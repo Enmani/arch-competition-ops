@@ -442,6 +442,57 @@ def test_invalid_later_listing_keeps_prior_rows_and_retries_the_failed_page(
         assert cx.execute("SELECT count(*) FROM items").fetchone()[0] == 2
 
 
+@pytest.mark.parametrize("saved_cursor", ["", "3:0"])
+def test_ggzy_stops_at_the_listing_limit_and_restarts_a_position_beyond_it(
+    tmp_path, monkeypatch, saved_cursor
+):
+    from support import REPO_ROOT
+
+    from arch_competition_ops.collectors.ggzy import collect as ggzy
+    from arch_competition_ops.collectors.ggzy import fetch
+    from arch_competition_ops.config_loader import load_source_catalog
+
+    catalog = load_source_catalog(Settings(root=REPO_ROOT)).sources
+    source = next(s for s in catalog if s.source_id == "ggzy_public_notices")
+    write_source_catalog(tmp_path)
+    (tmp_path / "config/sources.yml").write_text(
+        yaml.safe_dump({"sources": [source.model_dump()]}), encoding="utf-8"
+    )
+    settings = Settings(root=tmp_path, ai_enabled=False)
+    calls = []
+
+    def listing(url, data):
+        page = int(data["PAGENUMBER"])
+        calls.append(page)
+        if page > 2:
+            # The live answer to page 51 when the query reports 50 pages.
+            return '{"code":804,"message":"refine the query","data":null}'
+        row = {
+            "id": str(page),
+            "title": "Project",
+            "url": f"/{page}",
+            "publishTime": clock.today().isoformat(),
+        }
+        return json.dumps({"code": 200, "data": {"records": [row], "pages": 2}})
+
+    monkeypatch.setattr(fetch, "LISTING_PAGE_SIZE", 1)
+    monkeypatch.setattr(ggzy, "default_fetch_list", listing)
+    monkeypatch.setattr(ggzy, "make_page_fetcher", lambda _: lambda url: "Project")
+    db = initialize_database(settings)
+    if saved_cursor:
+        backlog.collection_window(db, "ggzy_public_notices", clock.today().isoformat(), 9, 7, True)
+        with connect(db) as cx:
+            cx.execute("UPDATE collection_resume SET cursor=?", (saved_cursor,))
+            cx.commit()
+
+    ingest_source(settings, source_id="ggzy_public_notices", collect_only=True)
+
+    assert calls == ([3, 1, 2] if saved_cursor else [1, 2])
+    with connect(db) as cx:
+        assert cx.execute("SELECT count(*) FROM items").fetchone()[0] == 2
+        assert not cx.execute("SELECT * FROM collection_resume").fetchall()
+
+
 @pytest.mark.parametrize("code", ["http_400", "http_404"])
 def test_invalid_model_or_request_pauses_the_batch_and_reports_a_failure(
     workspace, monkeypatch, code
