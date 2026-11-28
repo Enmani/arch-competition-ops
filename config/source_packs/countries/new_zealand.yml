@@ -1,5 +1,8 @@
 # AI maintenance note:
 # GETS offers an official current-tenders RSS feed.
+# Disabled since 2026-11-28: the site's security filter answers the feed with HTTP 403 ("blocked
+# for security purposes"), seen from the daily runner since 2026-11-23. Do not work around the
+# block. Enable again once the operator allows the reader or publishes another open-tender feed.
 # Keep the source compact here and improve the shared RSS collector if another country can reuse the same feed pattern.
 sources:
   - source_id: gets_open_tenders
@@ -12,7 +15,7 @@ sources:
     extractor: generic_listing_html
     source_tier: primary
     priority: 0.88
-    enabled: true
+    enabled: false
     regions:
       - oceania
       - new_zealand
