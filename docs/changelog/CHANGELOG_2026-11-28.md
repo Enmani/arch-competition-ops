@@ -11,7 +11,7 @@ related_docs:
 
 ### Changed
 
-French notice paging now resumes within a publication day. Interrupted JSON and Atom listings retain earlier pages and the failed page position. A temporary detail failure keeps the original listing for retry. Repeated provider request failures stop further submissions. A truncated title translation leaves that group pending and the remaining groups can still run within the existing limit. The cloud job reserves time for publication and backup. Large backups span multiple verified objects. Web builds bundle the existing typefaces to avoid depending on a remote font response.
+French notice paging now resumes within a publication day. Interrupted JSON and Atom listings retain earlier pages and the failed page position. A temporary detail failure keeps the original listing for retry. The China listing offers 50 pages and answers later pages with code 804, so a read ends at the last offered page and a saved position beyond it restarts from page 1. Repeated provider request failures stop further submissions. A truncated title translation leaves that group pending and the remaining groups can still run within the existing limit. The cloud job reserves time for publication and backup. Large backups span multiple verified objects. Web builds bundle the existing typefaces to avoid depending on a remote font response.
 
 ### Why
 
@@ -19,7 +19,7 @@ The daily runs repeatedly lost collection progress. The compressed state was app
 
 ### Validation
 
-Run `npm run check`. Collector, screening, workflow and backup regressions use local fixtures. The BOAMP records API returned all 2,281 notices in the 21–27 November window during a resumed read. The production web build also runs with the malformed remote font response from the historical CI failure simulated locally. The bundled fonts and their licenses come from [Google Fonts](https://github.com/google/fonts/tree/5026800714d07231937d92eb4cceabf06e05d74e/ofl).
+Run `npm run check`. Collector, screening, workflow and backup regressions use local fixtures. The BOAMP records API returned all 2,281 notices in the 21–27 November window during a resumed read. Two live collect-only batches of all 24 sources ran without model calls; the second ended with only the SCP (HTTP 503) and GETS (HTTP 403) failures. The production web build also runs with the malformed remote font response from the historical CI failure simulated locally. The bundled fonts and their licenses come from [Google Fonts](https://github.com/google/fonts/tree/5026800714d07231937d92eb4cceabf06e05d74e/ofl).
 
 ### Modified Files
 
