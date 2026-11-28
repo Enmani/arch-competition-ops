@@ -60,7 +60,7 @@ def _read_openai(client, provider, request, output_type):
             error_class="insufficient_quota" if quota else f"http_{exc.status_code}",
             rejected=400 <= exc.status_code < 500,
             retry_after=exc.response.headers.get("retry-after", ""),
-            pause=quota or exc.status_code in {401, 402, 403, 429},
+            pause=quota or exc.status_code in {401, 402, 403, 404, 429},
         )
     except APIConnectionError:
         return ProviderResult(error_class="transport_error")

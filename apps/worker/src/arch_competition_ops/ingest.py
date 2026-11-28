@@ -306,9 +306,6 @@ def ingest_source(
     # enter the ledger only once the records are durably written.
     screened: list[tuple[int, str, str | None]] = []
     last_error: str | None = None
-    # Consecutive provider 400s: three in a row point at the account or request shape, not at the
-    # notices, so they are deferred (not counted against a notice) and the batch pauses.
-    bad_request_streak = 0
     # The paid assessments run first, concurrently and in input order; everything after them
     # (parse, verify, geocode, store) stays sequential. Geocoding is paced at one request a second.
     t_ai = time.monotonic()
@@ -332,7 +329,6 @@ def ingest_source(
                 if outcome.error is not None:
                     raise outcome.error
                 assessment = outcome.assessment
-                bad_request_streak = 0
                 record = assessment.record
                 if record is None:
                     exclusions[assessment.request_id] = exclusion_identity(
@@ -409,6 +405,11 @@ def ingest_source(
                     code = provider_code(exc)
                     retry = backlog.defer(db_path, pending[position].row_id, code, criteria_hash)
                     result.notes.append(f"deferred[{source_id}/{code}] retry_at={retry}")
+                    if code in {"http_400", "http_404"}:
+                        last_error = code
+                        result.failures.append(
+                            DocumentFailure(log_url(document.source_url), stage, code)
+                        )
                 else:
                     result.notes.append(str(exc))
                 result.batch_paused = not isinstance(exc, SourceDailyLimitReached)
@@ -417,7 +418,6 @@ def ingest_source(
                 code = provider_code(exc) if isinstance(exc, ScreeningError) else error_class(exc)
                 url = log_url(document.source_url)
                 logger.warning("Notice %s at %s: %s", url, stage, code)
-                bad_request_streak = bad_request_streak + 1 if code == "http_400" else 0
                 result.failures.append(DocumentFailure(url, stage, code))
                 specific = (
                     code
@@ -447,11 +447,6 @@ def ingest_source(
                     retry = backlog.defer(db_path, pending[position].row_id, code, criteria_hash)
                     result.notes.append(f"deferred[{source_id}/{code}] retry_at={retry}")
                     result.deferred += 1
-                    if bad_request_streak >= 3:
-                        result.deferred += len(documents) - position - 1
-                        result.notes.append(f"paused[{source_id}/http_400] repeated bad requests")
-                        result.batch_paused = True
-                        break
                 last_error = code
                 continue
             assessment.record = record

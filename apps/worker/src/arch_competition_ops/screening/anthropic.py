@@ -59,7 +59,7 @@ def read_messages(client, request, output_type):
             status == 400 and bool({"billing", "credit", "credits"} & set(str(kind).split("_")))
         )
         result.error_class = "insufficient_quota" if quota else f"http_{status}"
-        result.pause = quota or status in {401, 403, 429}
+        result.pause = quota or status in {401, 403, 404, 429}
         result.rejected = status < 500
     except APITimeoutError:
         # A notice that outruns the timeout is that notice's problem, not an outage.

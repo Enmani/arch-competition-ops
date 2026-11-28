@@ -140,6 +140,7 @@ def test_unusable_generation_is_charged_without_publishing(workspace, monkeypatc
         (400, "insufficient_credits", "balance", "insufficient_quota", True, 1),
         (400, "invalid_request_error", "Insufficient credits", "http_400", False, 1),
         (400, "invalid_request_error", "invalid schema", "http_400", False, 1),
+        (404, "not_found_error", "model: unavailable", "http_404", True, 1),
         (422, "invalid_request_error", "bad field", "http_422", False, 1),
     ],
 )

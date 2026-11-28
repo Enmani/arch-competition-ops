@@ -431,3 +431,20 @@ def test_invalid_later_listing_keeps_prior_rows_and_retries_the_failed_page(
     assert calls == [1, 2, 2, 2, 3]
     with connect(settings.resolve_path(settings.db)) as cx:
         assert cx.execute("SELECT count(*) FROM items").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("code", ["http_400", "http_404"])
+def test_invalid_model_or_request_pauses_the_batch_and_reports_a_failure(
+    workspace, monkeypatch, code
+):
+    settings, source, db = workspace
+
+    def rejected(*args, **kwargs):
+        raise ScreeningPaused(code)
+
+    monkeypatch.setattr(service, "assess_document", rejected)
+    result = ingest_source(settings, source_id=source.source_id, collected_documents=[DOC])
+    assert result.batch_paused
+    assert [failure.error for failure in result.failures] == [code]
+    with connect(db) as cx:
+        assert tuple(cx.execute("SELECT status,attempts FROM items").fetchone()) == ("queued", 0)

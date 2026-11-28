@@ -147,7 +147,14 @@ def finish_screening(
 ) -> None:
     # Unknown network outcomes keep their reservation, including across process restarts.
     with write_transaction(db_path) as connection:
-        if error_code in {"http_429", "insufficient_quota", "http_401", "http_402", "http_403"}:
+        if error_code in {
+            "http_429",
+            "insufficient_quota",
+            "http_401",
+            "http_402",
+            "http_403",
+            "http_404",
+        }:
             connection.execute("DELETE FROM daily_notice_reads WHERE request_id=?", (request_id,))
         connection.execute(
             "UPDATE ai_screening_runs SET status = ?, result_json = ?, error_code = ?, "
