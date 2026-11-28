@@ -48,7 +48,7 @@ jobs:
     name: Ingest and sync
     if: github.repository == 'Enmani/arch-competition-ops'
     runs-on: ubuntu-latest
-    timeout-minutes: 350 # GitHub's hard limit for a job is 360
+    timeout-minutes: &job_minutes 350 # GitHub's hard limit for a job is 360
     permissions:
       contents: read
       actions: write # only for the keepalive step at the end
@@ -56,6 +56,10 @@ jobs:
       run:
         shell: bash # bash -e -o pipefail
     env:
+      JOB_MINUTES: *job_minutes
+      POLISH_MINUTES: &polish_minutes 20
+      SYNC_MINUTES: &sync_minutes 30
+      PUSH_MINUTES: &push_minutes 15
       PYTHONUTF8: "1"
       NO_COLOR: "1"
       BATCH_ID: ${{ inputs.batch_id || 'all_enabled' }}
@@ -67,6 +71,9 @@ jobs:
       ARCH_COMPETITION_OPS_AI_DAILY_BUDGET_USD: "5"
       ARCH_COMPETITION_OPS_AI_MONTHLY_BUDGET_USD: "100"
     steps:
+      - name: Record job start
+        run: echo "JOB_START_SECONDS=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -122,10 +129,15 @@ jobs:
       # Some sources failing is normal: record the exit code, finish the sync, and fail the job in
       # the last step. The step has its own limit, well under the job's, so that a runaway ingest
       # still leaves time for the D1 sync and the state push (the job limit would skip them).
+      - name: Reserve time for publication and backup
+        id: allowance
+        if: ${{ inputs.dry_run != true }}
+        run: node scripts/ingest-time-budget.mjs >> "$GITHUB_OUTPUT"
+
       - name: Ingest batch
         id: ingest
         if: ${{ inputs.dry_run != true }}
-        timeout-minutes: 290
+        timeout-minutes: ${{ fromJSON(steps.allowance.outputs.minutes) }}
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -149,7 +161,7 @@ jobs:
       - name: Polish titles
         if: ${{ steps.ingest.outcome == 'success' && steps.ingest.outputs.paid_reading_paused != 'true' && inputs.dry_run != true && inputs.collect_only != true }}
         continue-on-error: true
-        timeout-minutes: 20
+        timeout-minutes: *polish_minutes
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
@@ -167,7 +179,7 @@ jobs:
       # failed pull.
       - name: Sync to D1
         if: ${{ always() && steps.pull.outcome == 'success' && inputs.dry_run != true && inputs.collect_only != true }}
-        timeout-minutes: 30
+        timeout-minutes: *sync_minutes
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -176,7 +188,7 @@ jobs:
       - name: Push state to R2
         id: push
         if: ${{ always() && steps.pull.outcome == 'success' }}
-        timeout-minutes: 15
+        timeout-minutes: *push_minutes
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
