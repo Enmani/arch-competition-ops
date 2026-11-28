@@ -11,8 +11,10 @@ from arch_competition_ops.collectors.common import fetch_json_post
 from arch_competition_ops.collectors.pagination import (
     bounded_pages,
     current_pages,
+    listing_rows,
     observe_page,
     page_limit,
+    read_listing_page,
     repeated_page,
     unfinished_page,
 )
@@ -188,6 +190,11 @@ def _search(
     repeated some same-day notices across pages and so skipped others, and iteration combined
     with a sort stopped early (750, or 500 at page size 100). Callers sort locally.
     """
+
+    def fetch_results(body):
+        response = fetch(TED_SEARCH_URL, body)
+        return listing_rows(response, "notices"), response.get("iterationNextToken")
+
     kept: list[dict[str, Any]] = []
     window = current_pages()
     token = (window.cursor or None) if window else None
@@ -201,14 +208,16 @@ def _search(
         }
         if token:
             body["iterationNextToken"] = token
-        response = fetch(TED_SEARCH_URL, body)
-        notices = response.get("notices", []) if isinstance(response, dict) else []
+        result = read_listing_page(fetch_results, body)
+        if result is None:
+            break
+        notices, token_next = result
         if not observe_page(_notice_key(n) or n for n in notices if isinstance(n, dict)):
             break
         kept.extend(notice for notice in notices if isinstance(notice, dict))
         if window:
             window.rows = len(kept)
-        token = response.get("iterationNextToken") if isinstance(response, dict) else None
+        token = token_next
         if token and token in tokens:
             repeated_page()
             break

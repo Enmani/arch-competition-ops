@@ -17,6 +17,7 @@ from arch_competition_ops.collectors.common import (
 from arch_competition_ops.collectors.pagination import (
     bounded_pages,
     current_pages,
+    listing_rows,
     observe_page,
     page_limit,
     read_listing_page,
@@ -215,9 +216,12 @@ def collect_boamp_documents(
     window_start = _window_start(publication_date_from)
     documents: list[CollectedSourceDocument] = []
 
+    def fetch_results(url):
+        return listing_rows(get_json(url), "results")
+
     for page in bounded_pages(range(page_limit(MAX_PAGES))):
         url = _search_url(window_start, page)
-        results = read_listing_page(get_json, url, "results")
+        results = read_listing_page(fetch_results, url)
         if not results:
             return documents
 

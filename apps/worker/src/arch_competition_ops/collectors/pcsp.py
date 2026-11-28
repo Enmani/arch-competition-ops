@@ -23,6 +23,7 @@ from arch_competition_ops.collectors.pagination import (
     page_items,
     page_limit,
     page_position,
+    read_listing_page,
     repeated_page,
     unfinished_page,
 )
@@ -84,6 +85,10 @@ def _feed_entries(fetcher: FetchText, first_url: str, window_start: str) -> Iter
     Files are read one at a time and only as long as the caller keeps asking. Reading stops
     after the first file that reaches entries older than the window.
     """
+
+    def fetch_feed(url):
+        return ET.fromstring(fetcher(url))
+
     url: str | None = page_position(first_url)
     visited: set[str] = set()
     for _ in bounded_pages(range(page_limit(FEED_MAX_FILES))):
@@ -93,7 +98,9 @@ def _feed_entries(fetcher: FetchText, first_url: str, window_start: str) -> Iter
         if url is None:
             return
         visited.add(url)
-        root = ET.fromstring(fetcher(url))
+        root = read_listing_page(fetch_feed, url)
+        if root is None:
+            return
         reached_older = False
         for entry in page_items(root.findall("atom:entry", ATOM_NS)):
             updated = parse_date_string(

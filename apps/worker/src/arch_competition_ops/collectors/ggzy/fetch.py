@@ -18,6 +18,7 @@ from arch_competition_ops.collectors.ggzy.html_text import (
 from arch_competition_ops.collectors.pagination import (
     bounded_pages,
     current_pages,
+    listing_rows,
     observe_page,
     page_limit,
     read_listing_page,
@@ -125,10 +126,10 @@ def iter_candidate_rows(
             },
             fetch_list=fetch_list,
         )
-        return json.loads(raw)
+        return listing_rows(json.loads(raw), "data", "records")
 
     for page_number in bounded_pages(range(page, page + page_limit(200))):
-        records = read_listing_page(fetch_page, page_number, "data", "records")
+        records = read_listing_page(fetch_page, page_number)
         if records is None:
             break
 

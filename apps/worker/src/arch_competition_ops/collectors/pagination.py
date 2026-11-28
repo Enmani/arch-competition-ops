@@ -80,16 +80,23 @@ class ListingResponseError(RuntimeError):
     """The upstream response did not contain its documented list of records."""
 
 
-def read_listing_page(fetch, argument, *keys):
+def listing_rows(payload, *keys):
+    for key in keys:
+        payload = payload.get(key) if isinstance(payload, dict) else None
+    if not isinstance(payload, list):
+        raise ListingResponseError()
+    return payload
+
+
+def read_listing_page(fetch, argument):
     state = current_pages()
     try:
-        rows = fetch(argument)
-        for key in keys:
-            rows = rows.get(key) if isinstance(rows, dict) else None
-        if not isinstance(rows, list):
-            raise ListingResponseError()
-        return rows
-    except (HttpError, ListingResponseError, json.JSONDecodeError) as exc:
+        try:
+            return fetch(argument)
+        except (json.JSONDecodeError, ElementTree.ParseError) as exc:
+            # A truncated response says nothing about the validity of our saved cursor.
+            raise ListingResponseError() from exc
+    except (HttpError, ListingResponseError) as exc:
         if not state or not state.rows or not state.cursor:
             raise
         # Keep the preceding pages and their resume position. The ingest reports the

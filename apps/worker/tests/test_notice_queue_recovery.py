@@ -357,9 +357,16 @@ def test_outage_does_not_discard_a_resumable_window(tmp_path, monkeypatch, error
         assert cx.execute("SELECT count(*) FROM items").fetchone()[0] == 2
 
 
-@pytest.mark.parametrize("family", ["ggzy_public_notices", "boamp_design_notices"])
+@pytest.mark.parametrize(
+    ("family", "malformed_json"),
+    [
+        ("ggzy_public_notices", False),
+        ("boamp_design_notices", False),
+        ("ggzy_public_notices", True),
+    ],
+)
 def test_invalid_later_listing_keeps_prior_rows_and_retries_the_failed_page(
-    tmp_path, monkeypatch, family
+    tmp_path, monkeypatch, family, malformed_json
 ):
     from support import REPO_ROOT
 
@@ -386,7 +393,7 @@ def test_invalid_later_listing_keeps_prior_rows_and_retries_the_failed_page(
             page = int(data["PAGENUMBER"])
             calls.append(page)
             if page == 2 and bad_page:
-                return '{"code":500,"data":null}'
+                return '{"data":' if malformed_json else '{"code":500,"data":null}'
             rows = [{"id": str(page), "title": "Project", "url": f"/{page}"}] if page <= 2 else []
             return json.dumps({"code": 200, "data": {"records": rows}})
 
@@ -420,11 +427,11 @@ def test_invalid_later_listing_keeps_prior_rows_and_retries_the_failed_page(
     def run():
         return ingest_source(settings, source_id=family, collect_only=True)
 
-    with pytest.raises(IngestError, match="ListingResponseError"):
+    with pytest.raises(IngestError, match="ListingResponseError|JSONDecodeError"):
         run()
     with connect(settings.resolve_path(settings.db)) as cx:
         assert cx.execute("SELECT count(*) FROM items").fetchone()[0] == 1
-    with pytest.raises(IngestError, match="ListingResponseError"):
+    with pytest.raises(IngestError, match="ListingResponseError|JSONDecodeError"):
         run()
     bad_page = False
     run()
@@ -448,3 +455,43 @@ def test_invalid_model_or_request_pauses_the_batch_and_reports_a_failure(
     assert [failure.error for failure in result.failures] == [code]
     with connect(db) as cx:
         assert tuple(cx.execute("SELECT status,attempts FROM items").fetchone()) == ("queued", 0)
+
+
+@pytest.mark.parametrize("format_name", ["uk_ocds", "pcsp_atom", "ted"])
+def test_linked_listings_return_completed_pages_when_a_later_fetch_fails(format_name):
+    from arch_competition_ops.collectors import pcsp, ted, uk_ocds
+    from arch_competition_ops.collectors.pagination import track_pages
+
+    first, second = "https://source.example/first", "https://source.example/second"
+    calls = []
+    failure = HttpTransportError("unavailable", url=second)
+
+    def fetch(page, body=None):
+        if body is not None:
+            page = body.get("iterationNextToken") or first
+        calls.append(page)
+        if page == second:
+            raise failure
+        if format_name == "pcsp_atom":
+            return (
+                '<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>one</id></entry>'
+                f'<link rel="next" href="{second}"/></feed>'
+            )
+        if format_name == "ted":
+            return {"notices": [{"publication-number": "one"}], "iterationNextToken": second}
+        return {"releases": [{"id": "one"}], "links": {"next": second}}
+
+    def read():
+        if format_name == "pcsp_atom":
+            return list(pcsp._feed_entries(fetch, first, "2026-11-15"))
+        if format_name == "ted":
+            return ted._search(fetch, "example", page_size=1)
+        return list(uk_ocds.iter_ocds_releases(first, fetch))
+
+    with track_pages(5, 10, None, "") as progress:
+        assert len(read()) == 1
+        assert progress.interrupted is failure
+        assert progress.unfinished
+    with track_pages(5, 10, None, progress.cursor), pytest.raises(HttpTransportError):
+        read()
+    assert calls == [first, second, second]
