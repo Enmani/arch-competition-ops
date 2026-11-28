@@ -55,15 +55,18 @@ def test_providers_share_decision_usage_and_validation(ai_workspace, outcome):  
     assert row["status"] == ("failed" if outcome == "invalid" else "completed")
 
 
-@pytest.mark.parametrize("code,count", [("insufficient_quota", 1), ("rate_limit_exceeded", 4)])
-def test_quota_stops_further_notices(ai_workspace, monkeypatch, code, count):  # noqa: F811
+@pytest.mark.parametrize(
+    "status,code,count",
+    [(429, "insufficient_quota", 1), (429, "rate_limit_exceeded", 4), (404, "model_not_found", 1)],
+)
+def test_quota_stops_further_notices(ai_workspace, monkeypatch, status, code, count):  # noqa: F811
     settings, source = ai_workspace
     calls = []
 
     def fail(request):
         calls.append(request.url.path)
         return httpx.Response(
-            429, headers={"retry-after": "0"}, json={"error": {"message": "limit", "code": code}}
+            status, headers={"retry-after": "0"}, json={"error": {"message": "limit", "code": code}}
         )
 
     monkeypatch.setattr(service, "create_client", lambda _: mock_client(fail))
@@ -74,3 +77,23 @@ def test_quota_stops_further_notices(ai_workspace, monkeypatch, code, count):  #
     )
     assert len(calls) == count
     assert all(isinstance(item.error, ScreeningPaused) for item in outcomes)
+
+
+def test_repeated_bad_requests_stop_before_the_rest_of_the_source(ai_workspace, monkeypatch):  # noqa: F811
+    settings, source = ai_workspace
+    settings.ai_concurrency = 1
+    calls = []
+
+    def fail(*args, **kwargs):
+        calls.append(1)
+        raise ScreeningError("http_400")
+
+    monkeypatch.setattr(service, "assess_document", fail)
+    outcomes = service.assess_documents(
+        settings,
+        source=source,
+        documents=[(f"https://city.example/n/{i}", NOTICE) for i in range(10)],
+    )
+    assert len(calls) == 3
+    assert isinstance(outcomes[2].error, ScreeningPaused)
+    assert all(isinstance(item.error, ScreeningPaused) for item in outcomes[3:])

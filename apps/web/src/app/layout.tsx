@@ -1,5 +1,5 @@
 import type { Metadata, Viewport } from "next";
-import { Barlow_Condensed, Public_Sans } from "next/font/google";
+import localFont from "next/font/local";
 import { type ReactNode } from "react";
 
 import { getDictionary, getRequestLocale } from "@/i18n/server";
@@ -8,17 +8,20 @@ import { themeBootScript } from "@/lib/theme";
 
 import "./globals.css";
 
-// Weights follow what the stylesheets request: regular text, 600 and 700 (headings and bold).
-const displayFont = Barlow_Condensed({
-  subsets: ["latin"],
+// Bundle the fonts so production builds can run without contacting a font service.
+const displayFont = localFont({
+  src: [
+    { path: "./fonts/BarlowCondensed-Regular.woff", weight: "400" },
+    { path: "./fonts/BarlowCondensed-SemiBold.woff", weight: "600" },
+    { path: "./fonts/BarlowCondensed-Bold.woff", weight: "700" },
+  ],
   variable: "--font-display",
-  weight: ["400", "600", "700"],
 });
 
-const sansFont = Public_Sans({
-  subsets: ["latin"],
+const sansFont = localFont({
+  src: "./fonts/PublicSans.woff",
+  weight: "100 900",
   variable: "--font-sans",
-  weight: ["400", "600", "700"],
 });
 
 export const generateMetadata = async (): Promise<Metadata> => {

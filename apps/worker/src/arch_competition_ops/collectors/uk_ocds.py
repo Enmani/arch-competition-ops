@@ -10,10 +10,12 @@ from urllib.parse import urlsplit
 from arch_competition_ops.collectors.pagination import (
     bounded_pages,
     current_pages,
+    listing_rows,
     next_page,
     page_items,
     page_limit,
     page_position,
+    read_listing_page,
     repeated_page,
     unfinished_page,
 )
@@ -39,6 +41,11 @@ def iter_ocds_releases(
     stops early (enough documents kept) makes no further requests. A next link pointing at another
     host, a repeated link or more than ``OCDS_MAX_PAGES`` pages stops the walk with a warning.
     """
+
+    def fetch_package(url):
+        payload = fetch_json(url)
+        return listing_rows(payload, "releases"), payload.get("links")
+
     host = urlsplit(first_url).netloc
     seen: set[str] = set()
     url: str | None = page_position(first_url)
@@ -54,16 +61,16 @@ def iter_ocds_releases(
             )
             return
         seen.add(url)
-        payload = fetch_json(url)
-        if not isinstance(payload, dict):
+        result = read_listing_page(fetch_package, url)
+        if result is None:
             return
-        for release in page_items(payload.get("releases") or []):
+        releases, links = result
+        for release in page_items(releases):
             if isinstance(release, dict):
                 yield release
         if current_pages() and current_pages().rows >= current_pages().items:
             unfinished_page()
             return
-        links = payload.get("links")
         next_url = links.get("next") if isinstance(links, dict) else None
         url = next_url if isinstance(next_url, str) and next_url.strip() else None
         next_page(url)

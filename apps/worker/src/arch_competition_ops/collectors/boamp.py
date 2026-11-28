@@ -17,8 +17,10 @@ from arch_competition_ops.collectors.common import (
 from arch_competition_ops.collectors.pagination import (
     bounded_pages,
     current_pages,
+    listing_rows,
     observe_page,
     page_limit,
+    read_listing_page,
     unfinished_page,
 )
 from arch_competition_ops.models import SourceDefinition
@@ -128,15 +130,15 @@ def _window_start(publication_date_from: str | None) -> date:
 def _search_url(window_start: date, page: int) -> str:
     window = current_pages()
     where = f"dateparution >= date'{window_start.isoformat()}'"
+    offset = page * PAGE_SIZE
     if window and window.end:
-        where += f" AND dateparution <= date'{window.end}'"
-        if window.cursor:
-            published, notice_id = json.loads(window.cursor)
-            literal = json.dumps(notice_id)
-            where += (
-                f" AND (dateparution < date'{published}' OR "
-                f"(dateparution = date'{published}' AND idweb < {literal}))"
-            )
+        # The cursor is a day and the number of its notices already read. The API cannot order
+        # the text field ``idweb`` in ``where``, so the position inside a day is an offset. A
+        # notice added to that day shifts rows down and is read twice (the queue drops the
+        # copy); one removed from it between requests would let one unread row slip past.
+        until, offset = json.loads(window.cursor) if window.cursor else (window.end, 0)
+        where += f" AND dateparution <= date'{until}'"
+        offset = int(offset)
     return build_url(
         BOAMP_SEARCH_URL,
         {
@@ -144,7 +146,7 @@ def _search_url(window_start: date, page: int) -> str:
             # ``idweb`` breaks ties within a day so offset paging neither repeats nor skips rows.
             "order_by": "dateparution desc, idweb desc",
             "limit": PAGE_SIZE,
-            "offset": 0 if window and window.end else page * PAGE_SIZE,
+            "offset": offset,
         },
     )
 
@@ -214,10 +216,13 @@ def collect_boamp_documents(
     window_start = _window_start(publication_date_from)
     documents: list[CollectedSourceDocument] = []
 
+    def fetch_results(url):
+        return listing_rows(get_json(url), "results")
+
     for page in bounded_pages(range(page_limit(MAX_PAGES))):
-        response = get_json(_search_url(window_start, page))
-        results = response.get("results", []) if isinstance(response, dict) else []
-        if not isinstance(results, list) or not results:
+        url = _search_url(window_start, page)
+        results = read_listing_page(fetch_results, url)
+        if not results:
             return documents
 
         if not observe_page(
@@ -232,8 +237,10 @@ def collect_boamp_documents(
                 # Newest first: every later row is older than the window too.
                 return documents
             window = current_pages()
-            if window and publication_date and item.get("idweb"):
-                window.cursor = json.dumps([publication_date, item["idweb"]])
+            if window and publication_date:
+                day, read = json.loads(window.cursor) if window.cursor else (None, 0)
+                read = read + 1 if day == publication_date else 1
+                window.cursor = json.dumps([publication_date, read])
             document = _build_document(source, item, publication_date)
             if document is None:
                 continue

@@ -147,7 +147,14 @@ def finish_screening(
 ) -> None:
     # Unknown network outcomes keep their reservation, including across process restarts.
     with write_transaction(db_path) as connection:
-        if error_code in {"http_429", "insufficient_quota", "http_401", "http_402", "http_403"}:
+        if error_code in {
+            "http_429",
+            "insufficient_quota",
+            "http_401",
+            "http_402",
+            "http_403",
+            "http_404",
+        }:
             connection.execute("DELETE FROM daily_notice_reads WHERE request_id=?", (request_id,))
         connection.execute(
             "UPDATE ai_screening_runs SET status = ?, result_json = ?, error_code = ?, "
@@ -211,10 +218,13 @@ def shrink_old_screening_runs(db_path: Path, *, started_before: date) -> int:
     with write_transaction(db_path) as connection:
         # Legacy queue rows without a terminal timestamp use their first discovery.
         stamp = "COALESCE(terminal_at,first_seen)"
+        # Only queued rows are read. A finished, closed or retired notice returns to the queue only
+        # with the listing's fresh text, so its stored text goes at once (a third of the database
+        # on 2026-11-28). ``requeue_failed`` reuses stored text, so failed rows keep it longer.
         connection.execute(
-            f"UPDATE items SET payload='' WHERE status IN ('done','failed',"
-            "'aged_out','expired_unread','no_readable_text','closed_lifecycle') AND payload!='' "
-            f"AND {stamp} < ?",
+            "UPDATE items SET payload='' WHERE payload!='' AND (status IN "
+            "('done','aged_out','expired_unread','closed_lifecycle') OR (status IN "
+            f"('failed','no_readable_text') AND {stamp} < ?))",
             (started_before.isoformat(),),
         )
         removed = connection.execute(

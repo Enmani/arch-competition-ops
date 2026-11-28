@@ -312,27 +312,41 @@ def assess_documents(
     stop = threading.Event()
     budget_errors: list[Exception] = []
 
+    streak_lock = threading.Lock()
+    bad_requests = 0
+
     def work(item: tuple[str, str]) -> AssessmentOutcome:
+        nonlocal bad_requests
         if stop.is_set():
             return AssessmentOutcome(
                 error=budget_errors[0] if budget_errors else RuntimeError("assessment cancelled")
             )
         try:
-            return AssessmentOutcome(
-                assessment=assess_document(
-                    settings,
-                    source=source,
-                    source_url=item[0],
-                    payload=item[1],
-                    source_lock=False,
-                )
+            assessment = assess_document(
+                settings,
+                source=source,
+                source_url=item[0],
+                payload=item[1],
+                source_lock=False,
             )
-        except (ScreeningPaused, ScreeningBudgetExceeded) as exc:
-            budget_errors.append(exc)  # before the event, which workers check first
-            stop.set()
-            return AssessmentOutcome(error=exc)
-        except Exception as exc:  # noqa: BLE001 - one bad notice must not sink the pass
-            return AssessmentOutcome(error=exc)
+        except Exception as exc:  # noqa: BLE001 - independent notices continue after a local failure
+            outcome = AssessmentOutcome(error=exc)
+        else:
+            outcome = AssessmentOutcome(assessment=assessment)
+        # Observe completed requests before another worker starts a queued notice. Waiting for
+        # pool.map to return would send the whole source through a rejected request contract.
+        with streak_lock:
+            error = outcome.error
+            if isinstance(error, ScreeningError) and provider_code(error) == "http_400":
+                bad_requests += 1
+                if bad_requests >= 3:
+                    outcome.error = ScreeningPaused("http_400", cost_usd=error.cost_usd)
+            else:
+                bad_requests = 0
+            if isinstance(outcome.error, ScreeningPaused | ScreeningBudgetExceeded):
+                budget_errors.append(outcome.error)
+                stop.set()
+        return outcome
 
     db_path = initialize_database(settings)
     try:

@@ -18,8 +18,10 @@ from arch_competition_ops.collectors.ggzy.html_text import (
 from arch_competition_ops.collectors.pagination import (
     bounded_pages,
     current_pages,
+    listing_rows,
     observe_page,
     page_limit,
+    read_listing_page,
     unfinished_page,
 )
 from arch_competition_ops.http import HttpError, HttpStatusError, HttpTransportError
@@ -34,6 +36,9 @@ BASE_URL = "https://www.ggzy.gov.cn"
 LIST_FETCH_ATTEMPTS = 3
 DEFAULT_LOOKBACK_DAYS = 45
 LISTING_PAGE_SIZE = 20
+# The listing offers at most ``data.pages`` pages (50 pages of 20 on 2026-11-28) and answers a
+# later page with this code and no data, so a position beyond the end can never be read.
+LISTING_END_CODE = "804"
 
 ListFetcher = Callable[[str, dict[str, Any]], str]
 PageFetcher = Callable[[str], str]
@@ -111,8 +116,8 @@ def iter_candidate_rows(
     seen_ids: set[str] = set()
     candidates: list[dict[str, Any]] = []
 
-    for page_number in bounded_pages(range(page, page + page_limit(200))):
-        response_text = fetch_list_with_retries(
+    def fetch_page(page_number):
+        raw = fetch_list_with_retries(
             LIST_API_URL,
             {
                 "SOURCE_TYPE": "1",
@@ -124,10 +129,17 @@ def iter_candidate_rows(
             },
             fetch_list=fetch_list,
         )
-        payload = json.loads(response_text)
-        records = payload.get("data", {}).get("records", [])
-        if not isinstance(records, list):
+        body = json.loads(raw)
+        if isinstance(body, dict) and str(body.get("code")) == LISTING_END_CODE:
+            # collect_window drops a saved position that raises this and reads page 1 again.
+            raise ValueError("GGZY page is beyond the listing limit")
+        return listing_rows(body, "data", "records"), body["data"].get("pages")
+
+    for page_number in bounded_pages(range(page, page + page_limit(200))):
+        result = read_listing_page(fetch_page, page_number)
+        if result is None:
             break
+        records, last_page = result
 
         before = len(seen_ids)
         if not observe_page(r.get("id") or r for r in records if isinstance(r, dict)):
@@ -162,6 +174,9 @@ def iter_candidate_rows(
         if window:
             window.cursor = f"{page_number + 1}:0"
 
+        if isinstance(last_page, int) and page_number >= last_page:
+            logger.warning("GGZY listing ends at page %d; older notices are not offered", last_page)
+            break
         if len(records) < LISTING_PAGE_SIZE:
             break
         if before == len(seen_ids):

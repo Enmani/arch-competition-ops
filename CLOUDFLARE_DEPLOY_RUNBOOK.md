@@ -351,7 +351,7 @@ git push
 1. pulls the worker state from the private R2 bucket `arch-competition-state` (`scripts/cloud-state.mjs pull`): `data/competitions.sqlite` (notice ledger, paid-assessment cache, all records) and `data/geocoding-cache.json`;
 2. `cleanup-expired-competitions`, then `ingest-batch --batch-id all_enabled` with AI on, 8 assessments at once, caps of 5 USD a day and 100 USD a month;
 3. `node scripts/export-d1-data.mjs --apply`: upserts the worker-owned tables into production D1 and deletes expired and excluded records there (`0090-retention.sql`);
-4. pushes the new state as a new generation (`scripts/cloud-state.mjs push`), keeping the newest 14.
+4. pushes the new state as a new generation (`scripts/cloud-state.mjs push`), keeping the newest 14 while their archives total at most 5 GiB (the newest two are always kept).
 
 The ingestion step defaults to Anthropic Messages, claude-haiku-5-5 and low effort. The owner has 100 USD in monthly credit, which expires at the end of each month. GitHub Actions repository variables AI_PROVIDER, AI_MODEL and AI_REASONING_EFFORT override those defaults. For OpenAI Responses, select openai, set an OpenAI model and add OPENAI_API_KEY. Only screening and the separate bilingual title step receive the selected model credentials. A title failure leaves collected notices and screening results intact.
 
@@ -376,7 +376,7 @@ The state is the expensive part. Losing it, or starting from an empty database, 
    ```
 
    Clear the variables afterwards (see After Deployment).
-4. Make the local database the first generation. Do it right after the last local ingest, with the Windows task paused, so the ledger and the assessment cache of the cloud start from everything already paid for. The snapshot is taken with SQLite's backup API, so a running ingest does not corrupt it.
+4. Make the local database the first generation. Do it right after the last local ingest, with the Windows task paused, so the ledger and the assessment cache of the cloud start from everything already paid for. The snapshot is taken with SQLite's `VACUUM INTO`, so a running ingest does not corrupt it and space freed by retention is not uploaded.
 
    ```powershell
    node scripts/cloud-state.mjs push --init
@@ -409,7 +409,7 @@ From then on the cloud state is the master copy. To ingest locally again, run `n
 
 ### Restore an earlier state generation
 
-The newest 14 generations are kept under `state/<UTC timestamp>/` and indexed in `latest.json`. Restore into a scratch database so the local `data/competitions.sqlite` is not replaced, check it, then make it the newest generation:
+Up to 14 generations are kept under `state/<UTC timestamp>/`. Older ones are pruned first when the kept archives would pass 5 GiB, half of R2's 10 GB free storage. The newest two are always kept. The kept generations are indexed in `latest.json`. Restore into a scratch database so the local `data/competitions.sqlite` is not replaced, check it, then make it the newest generation:
 
 ```powershell
 npm --workspace apps/web exec -- wrangler r2 object get arch-competition-state/latest.json --remote --file ../../artifacts/latest.json
@@ -425,11 +425,11 @@ Remove-Item Env:ARCH_COMPETITION_OPS_DB
 
 ### Known limits
 
-- Job limit: a job may run 6 hours. The workflow caps the ingest step at 290 minutes so the D1 sync and the state push still run if the ingest takes too long; work finished before that is kept (ledger and assessment cache) and the next run continues. With 8 parallel assessments a normal day takes about half an hour; a large backfill (`publication_date_from`) can exceed it and is simply continued by the next run.
+- Job limit: a job may run 6 hours. Within its 350-minute job, the workflow subtracts elapsed setup time and reserves the configured time for title polishing, D1 sync and R2 backup plus two minutes for transitions. Ingest can use the remaining whole minutes up to 290; work finished before that is kept (ledger and assessment cache) and the next run continues. With 8 parallel assessments a normal day takes about half an hour; a large backfill (`publication_date_from`) can exceed it and is simply continued by the next run.
 - Schedules switch off: GitHub disables the schedule of a public repository after 60 days without repository activity. The last step of every run calls the workflow `enable` endpoint as a keepalive and never fails the run. If the schedule is ever off (Actions tab shows the workflow as disabled), enable it there or run `gh workflow enable daily-ingest.yml`.
 - Satellite preview images are not produced by the cloud run. Records that are new since the last local `npm run prewarm:previews -w @arch-competition/web` plus deploy show the locator placeholder until previews are rebuilt locally and the Worker is redeployed (see Preview images below).
 - The raw HTML evidence archive (`artifacts/html`) is not kept between runs; only the database and the geocode cache are stored.
-- Stored state is one gzip file per generation; `wrangler r2 object put` accepts objects up to about 300 MB, which is far above the current 10 MB database.
+- A generation stores each compressed file in one object up to 300 MiB. Larger gzip files are stored in ordered parts, each with its recorded size and checksum. Use the current restore script for generations containing parts. It also reads older single-object backups.
 - Pruning old generations is best effort: a failed delete only leaves an unreferenced object under `state/`, which can be removed by hand.
 - Only people with write access to the repository can start `workflow_dispatch` runs; forks and pull requests cannot start this workflow or read its secrets.
 
@@ -488,7 +488,7 @@ Satellite images use Esri World Imagery tiles. The site displays the credit line
 
 For a collection-only run, select **collect_only** in Daily ingest. It saves notices in the private worker database and pushes that state to R2. The next paid run reads the oldest eligible notices within each source. The log reports new notices, text lengths, known unfinished pages and backlog age per source. Set **publication_date_from** to recover older notices that failed before the queue existed.
 
-Changing the screening requirement, schema, provider, model or effort automatically requeues failed notices with up to three fresh attempts each. These retries share the normal paid limits: 100 reads per source per UTC day by default, USD 5 per run and day, and USD 100 per month. Title translation shares the spending limits. If older text has been cleared, the worker first tries to fetch the notice again.
+Changing the screening requirement, schema, provider, model or effort automatically requeues failed notices with up to three fresh attempts each. These retries share the normal paid limits. The batch starts with 100 slots per source by default and redistributes unused slots among sources with queued notices. Reads already reserved for the same source that UTC day count toward its allocation. Spending limits are USD 5 per run and day and USD 100 per month. Title translation shares the spending limits. If older text has been cleared, the worker first tries to fetch the notice again.
 Anthropic documents HTTP 402 for billing and may return a generic HTTP 400 for a configured spending limit. The worker also treats HTTP 400 with a billing or credit error type as an account pause. An ordinary `invalid_request_error` counts as a notice error even if its message mentions money. Repeated `http_400` lines are a reason to check the account limit as well as the request. [Anthropic error reference](https://platform.claude.com/docs/en/api/errors)
 
 A source report marked `no_readable_text` identifies a site root or notice URL whose listing and detail contain no readable notice. There is no model charge or model failure. After the first empty read the worker fetches again on later days, twice by default. The third empty read leaves a visible terminal entry; a new notice version or a manual requeue can restart it. BOAMP uses the public notice ID when the detail link is missing; rows without either identifier or link are counted as `missing_notice_url`.

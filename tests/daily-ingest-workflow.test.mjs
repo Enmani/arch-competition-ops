@@ -56,7 +56,7 @@ test("runs one at a time and never cancels a run half way", () => {
 
 test("only the owner's repository runs it, with a job limit under GitHub's 360 minutes", () => {
   assert.match(WORKFLOW, /^ {4}if: github\.repository == 'Enmani\/arch-competition-ops'$/m);
-  assert.match(WORKFLOW, /^ {4}timeout-minutes: 350\b/m);
+  assert.match(WORKFLOW, /^ {4}timeout-minutes: &job_minutes 350\b/m);
 });
 
 test("permissions: contents read at the top, actions write only inside the job", () => {
@@ -131,4 +131,24 @@ test("the budget and concurrency settings are set for the cloud run", () => {
   ]) {
     assert.ok(CODE.some((code) => code.trim() === line), line);
   }
+});
+
+test("ingest allowance leaves the full publication and backup time after a slow start", async () => {
+  const { ingestMinutes } = await import("../scripts/ingest-time-budget.mjs");
+  const limits = Object.fromEntries(["JOB", "POLISH", "SYNC", "PUSH"].map(name => {
+    if (name === "JOB") {
+      assert.match(WORKFLOW, /JOB_MINUTES: \*job_minutes/);
+      return [name, Number(WORKFLOW.match(/timeout-minutes: &job_minutes (\d+)/)[1])];
+    }
+    const match = WORKFLOW.match(new RegExp(name + "_MINUTES: (?:&\\w+ )?(\\d+)"));
+    assert.ok(match, name);
+    assert.ok(WORKFLOW.includes("timeout-minutes: *" + name.toLowerCase() + "_minutes"));
+    return [name, Number(match[1])];
+  }));
+  const tail = limits.POLISH + limits.SYNC + limits.PUSH;
+  const finish = (limits.JOB - tail - 2) * 60;
+  assert.equal(ingestMinutes(0, finish - 60, limits.JOB, tail), 1);
+  assert.equal(ingestMinutes(0, finish - 59, limits.JOB, tail), 0);
+  assert.equal(ingestMinutes(0, finish, limits.JOB, tail), 0);
+  assert.match(WORKFLOW, /timeout-minutes: .*steps\.allowance\.outputs\.minutes/);
 });

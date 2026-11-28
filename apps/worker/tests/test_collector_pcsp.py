@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from support import build_source
 
 from arch_competition_ops.collectors import pcsp
 from arch_competition_ops.collectors.pcsp import collect_pcsp_documents
+from arch_competition_ops.http import HttpStatusError, HttpTransportError
 
 FEED_URL = "https://contrataciondelsectorpublico.gob.es/sindicacion/sindicacion_643/feed.atom"
 DEEPLINK = "https://contrataciondelestado.es/wps/poc?uri=deeplink:detalle_licitacion&idEvl="
@@ -248,3 +250,26 @@ def test_ai_scope_keeps_design_and_build_works_tenders_by_title() -> None:
 
     assert [d.source_url.removeprefix(DEEPLINK) for d in documents] == ["mixto", "obras"]
     assert site.detail_keys() == ["mixto", "obras"]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        HttpTransportError("timeout", url=DEEPLINK),
+        HttpStatusError("offline", url=DEEPLINK, status_code=503),
+    ],
+)
+def test_unavailable_detail_retains_the_listing_and_later_notices(error):
+    entries = [_entry(key, "2026-05-12") for key in ("a", "b", "c")]
+    site = _Site({FEED_URL: _feed(entries)})
+
+    def fetch(url):
+        if url == DEEPLINK + "b":
+            raise error
+        return site(url)
+
+    docs = collect_pcsp_documents(_source(), publication_date_from="2026-05-12", fetch_text=fetch)
+    assert [d.source_url for d in docs] == [DEEPLINK + key for key in ("a", "b", "c")]
+    saved = json.loads(docs[1].payload)
+    assert saved["pendingDetailUrl"] == DEEPLINK + "b"
+    assert "Tender b" in saved["rawNotice"]
