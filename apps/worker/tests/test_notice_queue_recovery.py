@@ -178,6 +178,26 @@ def test_terminal_payload_retention_preserves_reason_and_pending_text(tmp_path):
     ]
 
 
+def test_recent_text_is_kept_only_where_a_requeue_reads_it(tmp_path):
+    from arch_competition_ops.storage.screening import shrink_old_screening_runs
+
+    db = initialize_database(Settings(root=tmp_path))
+    states = ["done", "closed_lifecycle", "aged_out", "expired_unread"]
+    kept = ["queued", "failed", "no_readable_text"]
+    with connect(db) as cx:
+        for state in states + kept:
+            cx.execute(
+                "INSERT INTO items(source_id,source_url,content_hash,payload,"
+                "first_seen,terminal_at,status) VALUES('city','https://city.example',?,"
+                "'notice text','2026-01-30','2026-01-31',?)",
+                (state, state),
+            )
+    shrink_old_screening_runs(db, started_before=date(2026, 1, 1))
+    with connect(db) as cx:
+        rows = dict(cx.execute("SELECT status,payload FROM items"))
+    assert rows == {s: "" for s in states} | {s: "notice text" for s in kept}
+
+
 def test_public_run_logs_hide_credentials_and_exception_body(
     workspace, monkeypatch, caplog, capsys
 ):

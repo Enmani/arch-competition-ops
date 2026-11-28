@@ -351,7 +351,7 @@ git push
 1. pulls the worker state from the private R2 bucket `arch-competition-state` (`scripts/cloud-state.mjs pull`): `data/competitions.sqlite` (notice ledger, paid-assessment cache, all records) and `data/geocoding-cache.json`;
 2. `cleanup-expired-competitions`, then `ingest-batch --batch-id all_enabled` with AI on, 8 assessments at once, caps of 5 USD a day and 100 USD a month;
 3. `node scripts/export-d1-data.mjs --apply`: upserts the worker-owned tables into production D1 and deletes expired and excluded records there (`0090-retention.sql`);
-4. pushes the new state as a new generation (`scripts/cloud-state.mjs push`), keeping the newest 14.
+4. pushes the new state as a new generation (`scripts/cloud-state.mjs push`), keeping the newest 14 while their archives total at most 5 GiB (the newest two are always kept).
 
 The ingestion step defaults to Anthropic Messages, claude-haiku-5-5 and low effort. The owner has 100 USD in monthly credit, which expires at the end of each month. GitHub Actions repository variables AI_PROVIDER, AI_MODEL and AI_REASONING_EFFORT override those defaults. For OpenAI Responses, select openai, set an OpenAI model and add OPENAI_API_KEY. Only screening and the separate bilingual title step receive the selected model credentials. A title failure leaves collected notices and screening results intact.
 
@@ -376,7 +376,7 @@ The state is the expensive part. Losing it, or starting from an empty database, 
    ```
 
    Clear the variables afterwards (see After Deployment).
-4. Make the local database the first generation. Do it right after the last local ingest, with the Windows task paused, so the ledger and the assessment cache of the cloud start from everything already paid for. The snapshot is taken with SQLite's backup API, so a running ingest does not corrupt it.
+4. Make the local database the first generation. Do it right after the last local ingest, with the Windows task paused, so the ledger and the assessment cache of the cloud start from everything already paid for. The snapshot is taken with SQLite's `VACUUM INTO`, so a running ingest does not corrupt it and space freed by retention is not uploaded.
 
    ```powershell
    node scripts/cloud-state.mjs push --init
@@ -409,7 +409,7 @@ From then on the cloud state is the master copy. To ingest locally again, run `n
 
 ### Restore an earlier state generation
 
-The newest 14 generations are kept under `state/<UTC timestamp>/` and indexed in `latest.json`. Restore into a scratch database so the local `data/competitions.sqlite` is not replaced, check it, then make it the newest generation:
+Up to 14 generations are kept under `state/<UTC timestamp>/`. Older ones are pruned first when the kept archives would pass 5 GiB, half of R2's 10 GB free storage. The newest two are always kept. The kept generations are indexed in `latest.json`. Restore into a scratch database so the local `data/competitions.sqlite` is not replaced, check it, then make it the newest generation:
 
 ```powershell
 npm --workspace apps/web exec -- wrangler r2 object get arch-competition-state/latest.json --remote --file ../../artifacts/latest.json

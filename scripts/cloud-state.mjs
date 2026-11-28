@@ -12,8 +12,8 @@
 //     state unless --force.
 // Objects: state/<UTC timestamp>/competitions.sqlite.gz, state/<UTC timestamp>/geocoding-cache.json.gz
 // and the small pointer latest.json (written last, so a half-finished push never becomes "latest").
-// The newest KEEP_GENERATIONS generations are kept. wrangler has no `r2 object list`, so latest.json
-// also carries the generation index.
+// The newest KEEP_GENERATIONS generations are kept while their archives fit STATE_BYTES_BUDGET.
+// wrangler has no `r2 object list`, so latest.json also carries the generation index.
 //
 // Output is counts only: never file contents, never environment values (logs of a public repo are
 // world-readable). Environment: ARCH_STATE_BUCKET (default arch-competition-state),
@@ -45,6 +45,11 @@ import { assertCloudflareCredentials, describeFailure, resolveWrangler, runWrang
 export const DEFAULT_BUCKET = "arch-competition-state";
 export const BUCKET_ENV_VAR = "ARCH_STATE_BUCKET";
 export const KEEP_GENERATIONS = 14;
+// R2's free tier stores 10 GB per account. A growing database drops the oldest generations once the
+// kept archives would pass this budget, so the history shortens instead of the bill growing. The
+// newest MIN_GENERATIONS stay regardless, so a damaged latest generation can still be rolled back.
+export const STATE_BYTES_BUDGET = 5 * 1024 ** 3;
+const MIN_GENERATIONS = 2;
 export const POINTER_KEY = "latest.json";
 const DB_FILE = "competitions.sqlite";
 const GEOCODE_FILE = "geocoding-cache.json";
@@ -60,7 +65,7 @@ export const USAGE = `Usage: node scripts/cloud-state.mjs <pull|push|stats> [opt
   pull                 download the newest state generation and restore data/competitions.sqlite
                        (and geocoding-cache.json). Fails when the bucket has no state.
   push                 snapshot the local database, check it, upload it as a new generation and
-                       prune generations beyond the newest ${KEEP_GENERATIONS}.
+                       prune generations beyond the newest ${KEEP_GENERATIONS} or the storage budget.
   stats                print row counts of the local database (key=value lines).
 
 Options:
@@ -149,11 +154,14 @@ function assertIntegrity(dbPath, label) {
   }
 }
 
-/** Consistent copy through SQLite's online backup API; a live database file is never copied. */
-async function snapshotDatabase(dbPath, snapshotPath) {
+/**
+ * Consistent, compacted copy (VACUUM INTO); a live database file is never copied. Text blanked by
+ * retention leaves free pages that still hold it, and a page-by-page copy would upload them again.
+ */
+function snapshotDatabase(dbPath, snapshotPath) {
   const database = new Database(dbPath, { fileMustExist: true });
   try {
-    await database.backup(snapshotPath);
+    database.prepare("VACUUM INTO ?").run(snapshotPath);
   } finally {
     database.close();
   }
@@ -244,7 +252,25 @@ function formatCounts(counts) {
 
 // -- commands ----------------------------------------------------------------------------------
 
-async function push({ context, dbPath, options, now, partSize }) {
+function generationBytes(generation) {
+  return [generation.db, generation.geocode].filter(Boolean).reduce((total, slot) => total + (slot.size ?? 0), 0);
+}
+
+/** How many of the newest generations to keep (see STATE_BYTES_BUDGET). */
+export function keptGenerations(generations, budget) {
+  let total = 0;
+  let count = 0;
+  for (const generation of generations.slice(0, KEEP_GENERATIONS)) {
+    total += generationBytes(generation);
+    if (count >= MIN_GENERATIONS && total > budget) {
+      break;
+    }
+    count += 1;
+  }
+  return count;
+}
+
+async function push({ context, dbPath, options, now, partSize, budget }) {
   if (!existsSync(dbPath)) {
     throw new StateError("No local database to push");
   }
@@ -257,7 +283,7 @@ async function push({ context, dbPath, options, now, partSize }) {
   }
 
   const snapshotPath = path.join(context.workDir, DB_FILE);
-  await snapshotDatabase(dbPath, snapshotPath);
+  snapshotDatabase(dbPath, snapshotPath);
   assertIntegrity(snapshotPath, "snapshot");
   const counts = readCounts(snapshotPath);
   if (pointer && !options.force && itemCount(counts) < itemCount(pointer.counts)) {
@@ -284,8 +310,9 @@ async function push({ context, dbPath, options, now, partSize }) {
   }
 
   const generations = [entry, ...(pointer ? [stripHistory(pointer), ...pointer.history] : [])];
-  const kept = generations.slice(0, KEEP_GENERATIONS);
-  const dropped = generations.slice(KEEP_GENERATIONS);
+  const keep = keptGenerations(generations, budget);
+  const kept = generations.slice(0, keep);
+  const dropped = generations.slice(keep);
   const version = kept.some(g => g.db.parts || g.geocode?.parts) ? 2 : 1;
   const nextPointer = { version, ...kept[0], history: kept.slice(1) };
   const pointerPath = path.join(context.workDir, "latest.next.json");
@@ -306,7 +333,8 @@ async function push({ context, dbPath, options, now, partSize }) {
   }
   context.log(
     `Pushed generation ${generation} to ${context.bucket} (${files.reduce((n, f) => n + archiveParts(entry[f.slot]).length, 0)} object(s), ` +
-      `${entry.db.size} bytes gz; ${formatCounts(counts)}); kept ${kept.length} generation(s), deleted ${deleted} object(s).`,
+      `${entry.db.size} bytes gz; ${formatCounts(counts)}); kept ${kept.length} generation(s) ` +
+      `(${kept.reduce((total, g) => total + generationBytes(g), 0)} bytes), deleted ${deleted} object(s).`,
   );
 }
 
@@ -393,7 +421,7 @@ function stats({ dbPath, log, now }) {
 export async function main(
   argv = process.argv.slice(2),
   env = process.env,
-  { log = console.log, repoRoot = REPO_ROOT, now = new Date(), partSize = MAX_PART_BYTES } = {},
+  { log = console.log, repoRoot = REPO_ROOT, now = new Date(), partSize = MAX_PART_BYTES, budget = STATE_BYTES_BUDGET } = {},
 ) {
   let workDir = null;
   try {
@@ -411,7 +439,7 @@ export async function main(
     const bucket = options.bucket ?? (env[BUCKET_ENV_VAR]?.trim() || DEFAULT_BUCKET);
     const context = createContext({ env, repoRoot, bucket, log, workDir });
     if (options.command === "push") {
-      await push({ context, dbPath, options, now, partSize });
+      await push({ context, dbPath, options, now, partSize, budget });
     } else {
       await pull({ context, dbPath, options });
     }

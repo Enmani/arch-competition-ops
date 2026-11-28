@@ -31,13 +31,13 @@ function setup(t) {
 }
 
 /** Run the CLI in-process; returns the exit code and what it printed. */
-async function run(ctx, argv, { env = {}, now = new Date("2026-11-15T02:00:00Z"), partSize } = {}) {
+async function run(ctx, argv, { env = {}, now = new Date("2026-11-15T02:00:00Z"), partSize, budget } = {}) {
   const out = [];
   const err = [];
   const original = console.error;
   console.error = (message) => err.push(String(message));
   try {
-    const code = await main(argv, { ...ctx.env, ...env }, { log: (line) => out.push(line), repoRoot: REPO_ROOT, now, partSize });
+    const code = await main(argv, { ...ctx.env, ...env }, { log: (line) => out.push(line), repoRoot: REPO_ROOT, now, partSize, budget });
     return { code, out: out.join("\n"), err: err.join("\n") };
   } finally {
     console.error = original;
@@ -324,4 +324,48 @@ test("a backup larger than one upload restores all parts and rejects a damaged l
   writeFileSync(ctx.r2(parts[1].key), "broken");
   assert.equal((await run(fresh, ["pull"])).code, 1);
   assert.equal(ledgerCount(fresh.dbPath), 5);
+});
+
+test("generations past the storage budget are pruned, keeping the newest two", async (t) => {
+  const ctx = setup(t);
+  seedLocal(ctx.dbPath, 1, { geocode: { a: 1 } });
+  const day = (n) => new Date(Date.UTC(2026, 10, 1 + n, 2, 0, 0));
+  assert.equal((await run(ctx, ["push", "--init"], { now: day(0) })).code, 0);
+  const first = JSON.parse(readFileSync(ctx.r2("latest.json"), "utf8"));
+  const size = first.db.size + first.geocode.size;
+
+  for (let n = 1; n < 5; n += 1) {
+    const result = await run(ctx, ["push"], { now: day(n), budget: size * 3.5 });
+    assert.equal(result.code, 0, result.err);
+  }
+  assert.deepEqual(readdirSync(ctx.r2("state")), ["20261103T020000Z", "20261104T020000Z", "20261105T020000Z"]);
+
+  const result = await run(ctx, ["push"], { now: day(5), budget: 1 });
+  assert.equal(result.code, 0, result.err);
+  assert.deepEqual(readdirSync(ctx.r2("state")), ["20261105T020000Z", "20261106T020000Z"]);
+  assert.equal(JSON.parse(readFileSync(ctx.r2("latest.json"), "utf8")).history.length, 1);
+});
+
+test("the pushed snapshot leaves out the free pages of deleted rows", async (t) => {
+  const ctx = setup(t);
+  seedLocal(ctx.dbPath, 1);
+  const database = new Database(ctx.dbPath);
+  database.exec("CREATE TABLE bulk(text TEXT)");
+  database.prepare("INSERT INTO bulk VALUES (?)").run("x".repeat(4 * 1024 * 1024));
+  database.exec("DELETE FROM bulk");
+  const pages = database.pragma("page_count", { simple: true });
+  assert.ok(database.pragma("freelist_count", { simple: true }) > 1000);
+  database.close();
+
+  assert.equal((await run(ctx, ["push", "--init"])).code, 0);
+  const result = await run(ctx, ["pull", "--force"]);
+  assert.equal(result.code, 0, result.err);
+  const restored = new Database(ctx.dbPath, { fileMustExist: true });
+  try {
+    assert.equal(restored.pragma("freelist_count", { simple: true }), 0);
+    assert.ok(restored.pragma("page_count", { simple: true }) < pages / 10);
+  } finally {
+    restored.close();
+  }
+  assert.equal(ledgerCount(ctx.dbPath), 1);
 });

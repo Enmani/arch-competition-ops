@@ -11,11 +11,11 @@ related_docs:
 
 ### Changed
 
-French notice paging now resumes within a publication day. Interrupted JSON and Atom listings retain earlier pages and the failed page position. A temporary detail failure keeps the original listing for retry. The China listing offers 50 pages and answers later pages with code 804, so a read ends at the last offered page and a saved position beyond it restarts from page 1. Repeated provider request failures stop further submissions. A truncated title translation leaves that group pending and the remaining groups can still run within the existing limit. The cloud job reserves time for publication and backup. Large backups span multiple verified objects. Web builds bundle the existing typefaces to avoid depending on a remote font response.
+French notice paging now resumes within a publication day. Interrupted JSON and Atom listings retain earlier pages and the failed page position. A temporary detail failure keeps the original listing for retry. The China listing offers 50 pages and answers later pages with code 804, so a read ends at the last offered page and a saved position beyond it restarts from page 1. Repeated provider request failures stop further submissions. A truncated title translation leaves that group pending and the remaining groups can still run within the existing limit. The cloud job reserves time for publication and backup. Large backups span multiple verified objects. Each backup is a compacted copy, the text of notices that are never read again is cleared at the daily cleanup, and old generations are pruned once the kept backups would pass 5 GiB. Web builds bundle the existing typefaces to avoid depending on a remote font response.
 
 ### Why
 
-The daily runs repeatedly lost collection progress. The compressed state was approaching the upload limit. The cloud runbook describes restoration and compatibility with older generations.
+The daily runs repeatedly lost collection progress. The compressed state was approaching the upload limit. In the 28 November state, the stored text of completed and closed notices was about a third of the 1.6 GB database; clearing it and compacting a copy reduced the compressed backup from 254 MB to 167 MB. The cloud runbook describes restoration and compatibility with older generations.
 
 ### Validation
 
