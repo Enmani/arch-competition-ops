@@ -223,7 +223,9 @@ def test_detail_fetching_is_bounded_by_the_requested_limit() -> None:
         SOURCE,
         limit=2,
         fetch_list=lambda _url, data: (
-            json.dumps(list_payload, ensure_ascii=False) if data["PAGENUMBER"] == "1" else "{}"
+            json.dumps(list_payload, ensure_ascii=False)
+            if data["PAGENUMBER"] == "1"
+            else json.dumps({"data": {"records": []}})
         ),
         fetch_detail=fetch_detail,
         today=date(2026, 5, 9),

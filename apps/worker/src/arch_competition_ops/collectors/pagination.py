@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from datetime import date
 from xml.etree import ElementTree
 
+from arch_competition_ops.http import HttpError
+
 
 @dataclass
 class Pages:
@@ -16,6 +18,7 @@ class Pages:
     end: str | None
     cursor: str = ""
     complete: bool = False
+    interrupted: Exception | None = None
     repeated: bool = False
     seen_pages: set[bytes] = field(default_factory=set)
     unfinished: int = 0
@@ -71,6 +74,29 @@ def repeated_page():
     if state := current_pages():
         state.repeated = True
         unfinished_page()
+
+
+class ListingResponseError(RuntimeError):
+    """The upstream response did not contain its documented list of records."""
+
+
+def read_listing_page(fetch, argument, *keys):
+    state = current_pages()
+    try:
+        rows = fetch(argument)
+        for key in keys:
+            rows = rows.get(key) if isinstance(rows, dict) else None
+        if not isinstance(rows, list):
+            raise ListingResponseError()
+        return rows
+    except (HttpError, ListingResponseError, json.JSONDecodeError) as exc:
+        if not state or not state.rows or not state.cursor:
+            raise
+        # Keep the preceding pages and their resume position. The ingest reports the
+        # failure after committing those rows so the next run can retry the same page.
+        state.interrupted = exc
+        unfinished_page()
+        return None
 
 
 def observe_page(keys):

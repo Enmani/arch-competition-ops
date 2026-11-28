@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -316,3 +317,117 @@ def test_enrichment_warning_omits_remote_identifier_and_error_text(monkeypatch, 
     assert anac.fetch_notice_detail("notice?token=PRIVATE") is None
     assert "PRIVATE" not in caplog.text
     assert "http_503" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "error",
+    [HttpTransportError("timeout", url=URL), HttpStatusError("down", url=URL, status_code=503)],
+)
+def test_outage_does_not_discard_a_resumable_window(tmp_path, monkeypatch, error):
+    from arch_competition_ops.collectors import ted
+
+    write_source_catalog(tmp_path, "ted_design_notices")
+    settings = Settings(root=tmp_path, ai_candidate_cap=1, ai_enabled=False)
+    calls = []
+    offline = False
+
+    def fetch(url, body):
+        token = body.get("iterationNextToken")
+        calls.append(token)
+        if offline:
+            raise error
+        return {
+            "notices": [{"publication-number": "two" if token else "one"}],
+            "iterationNextToken": "next" if not token else None,
+        }
+
+    monkeypatch.setattr(ted, "_default_fetch_json", fetch)
+
+    def run():
+        return ingest_source(settings, source_id="ted_design_notices", collect_only=True)
+
+    run()
+    offline = True
+    with pytest.raises(IngestError):
+        run()
+    offline = False
+    run()
+    assert calls == [None, "next", "next"]
+    with connect(settings.resolve_path(settings.db)) as cx:
+        assert cx.execute("SELECT count(*) FROM items").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("family", ["ggzy_public_notices", "boamp_design_notices"])
+def test_invalid_later_listing_keeps_prior_rows_and_retries_the_failed_page(
+    tmp_path, monkeypatch, family
+):
+    from support import REPO_ROOT
+
+    from arch_competition_ops.collectors import boamp
+    from arch_competition_ops.collectors.ggzy import collect as ggzy
+    from arch_competition_ops.config_loader import load_source_catalog
+
+    source = next(
+        s for s in load_source_catalog(Settings(root=REPO_ROOT)).sources if s.source_id == family
+    )
+    write_source_catalog(tmp_path)
+    (tmp_path / "config/sources.yml").write_text(
+        yaml.safe_dump({"sources": [source.model_dump()]}), encoding="utf-8"
+    )
+    settings = Settings(root=tmp_path, ai_enabled=False)
+    bad_page = True
+    calls = []
+    if family == "ggzy_public_notices":
+        from arch_competition_ops.collectors.ggzy import fetch
+
+        monkeypatch.setattr(fetch, "LISTING_PAGE_SIZE", 1)
+
+        def listing(url, data):
+            page = int(data["PAGENUMBER"])
+            calls.append(page)
+            if page == 2 and bad_page:
+                return '{"code":500,"data":null}'
+            rows = [{"id": str(page), "title": "Project", "url": f"/{page}"}] if page <= 2 else []
+            return json.dumps({"code": 200, "data": {"records": rows}})
+
+        monkeypatch.setattr(ggzy, "default_fetch_list", listing)
+        monkeypatch.setattr(ggzy, "make_page_fetcher", lambda _: lambda url: "Project")
+    else:
+        from urllib.parse import parse_qs, urlsplit
+
+        monkeypatch.setattr(boamp, "PAGE_SIZE", 1)
+
+        def records(url):
+            page = int(parse_qs(urlsplit(url).query)["offset"][0]) + 1
+            calls.append(page)
+            if page == 2 and bad_page:
+                return {"error_code": "service_unavailable"}
+            rows = (
+                [
+                    {
+                        "idweb": str(page),
+                        "dateparution": clock.today().isoformat(),
+                        "objet": "Project",
+                    }
+                ]
+                if page <= 2
+                else []
+            )
+            return {"results": rows}
+
+        monkeypatch.setattr(boamp, "_default_fetch_json", records)
+
+    def run():
+        return ingest_source(settings, source_id=family, collect_only=True)
+
+    with pytest.raises(IngestError, match="ListingResponseError"):
+        run()
+    with connect(settings.resolve_path(settings.db)) as cx:
+        assert cx.execute("SELECT count(*) FROM items").fetchone()[0] == 1
+    with pytest.raises(IngestError, match="ListingResponseError"):
+        run()
+    bad_page = False
+    run()
+    assert calls == [1, 2, 2, 2, 3]
+    with connect(settings.resolve_path(settings.db)) as cx:
+        assert cx.execute("SELECT count(*) FROM items").fetchone()[0] == 2

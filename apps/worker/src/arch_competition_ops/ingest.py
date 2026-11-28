@@ -266,6 +266,11 @@ def ingest_source(
             age_days=settings.unread_max_age_days,
             source=source,
         )
+        if pages.interrupted is not None:
+            record_run("failed", last_error=error_class(pages.interrupted))
+            raise IngestError(
+                source_id, "collection", pages.interrupted, f" ({stats})"
+            ) from pages.interrupted
         timings["collect_s"] = round(time.monotonic() - t_collect, 2)
         if pages.missing_notice_url:
             stats += f" missing_notice_url={pages.missing_notice_url}"

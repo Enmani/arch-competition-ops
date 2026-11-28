@@ -1,6 +1,7 @@
 """Collect a bounded window and restart once if the saved position is no longer usable."""
 
 from arch_competition_ops.collectors.pagination import track_pages
+from arch_competition_ops.http import HttpStatusError
 from arch_competition_ops.run_errors import error_class
 from arch_competition_ops.storage.backlog import reset_cursor
 
@@ -16,6 +17,12 @@ def collect_window(db, source_id, settings, end, cursor, collect):
                 pages.used += spent_pages
                 return documents, pages, notes
             except Exception as exc:
+                invalid_position = isinstance(exc, ValueError) or (
+                    isinstance(exc, HttpStatusError) and exc.status_code in {400, 404, 410, 422}
+                )
+                if not invalid_position:
+                    # An unavailable source gives no evidence that its saved position expired.
+                    raise
                 if not cursor or attempt:
                     if attempt:
                         reset_cursor(db, source_id, gap=True)

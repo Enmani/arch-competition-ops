@@ -20,6 +20,7 @@ from arch_competition_ops.collectors.pagination import (
     current_pages,
     observe_page,
     page_limit,
+    read_listing_page,
     unfinished_page,
 )
 from arch_competition_ops.http import HttpError, HttpStatusError, HttpTransportError
@@ -111,8 +112,8 @@ def iter_candidate_rows(
     seen_ids: set[str] = set()
     candidates: list[dict[str, Any]] = []
 
-    for page_number in bounded_pages(range(page, page + page_limit(200))):
-        response_text = fetch_list_with_retries(
+    def fetch_page(page_number):
+        raw = fetch_list_with_retries(
             LIST_API_URL,
             {
                 "SOURCE_TYPE": "1",
@@ -124,9 +125,11 @@ def iter_candidate_rows(
             },
             fetch_list=fetch_list,
         )
-        payload = json.loads(response_text)
-        records = payload.get("data", {}).get("records", [])
-        if not isinstance(records, list):
+        return json.loads(raw)
+
+    for page_number in bounded_pages(range(page, page + page_limit(200))):
+        records = read_listing_page(fetch_page, page_number, "data", "records")
+        if records is None:
             break
 
         before = len(seen_ids)

@@ -19,6 +19,7 @@ from arch_competition_ops.collectors.pagination import (
     current_pages,
     observe_page,
     page_limit,
+    read_listing_page,
     unfinished_page,
 )
 from arch_competition_ops.models import SourceDefinition
@@ -215,9 +216,9 @@ def collect_boamp_documents(
     documents: list[CollectedSourceDocument] = []
 
     for page in bounded_pages(range(page_limit(MAX_PAGES))):
-        response = get_json(_search_url(window_start, page))
-        results = response.get("results", []) if isinstance(response, dict) else []
-        if not isinstance(results, list) or not results:
+        url = _search_url(window_start, page)
+        results = read_listing_page(get_json, url, "results")
+        if not results:
             return documents
 
         if not observe_page(
