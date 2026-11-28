@@ -299,6 +299,8 @@ def test_cursor_restart_shares_item_cap_and_reports_failed_restart(tmp_path, mon
     result = run()
     assert calls == [None, "next1", "next2", None]
     assert any("cursor_reset=http_400" in note for note in result.notes)
+    with connect(settings.resolve_path(settings.db)) as cx:
+        assert cx.execute("SELECT count(*) FROM items").fetchone()[0] == 2
     offline = True
     with pytest.raises(IngestError, match="unavailable_windows=1"):
         run()
