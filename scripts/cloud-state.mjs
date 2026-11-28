@@ -20,7 +20,6 @@
 // ARCH_COMPETITION_OPS_DB, ARCH_WRANGLER_CMD (see lib/wrangler.mjs), CLOUDFLARE_API_TOKEN and
 // CLOUDFLARE_ACCOUNT_ID.
 
-import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
@@ -35,12 +34,12 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { gunzipSync, gzipSync } from "node:zlib";
 
 import Database from "better-sqlite3";
 
 import { resolveDatabasePath } from "./export-d1-data.mjs";
 import { utcTimestamp } from "./lib/d1-sync/batching.mjs";
+import { archiveParts, MAX_PART_BYTES, restoreArchive, uploadArchive } from "./lib/state-archive.mjs";
 import { assertCloudflareCredentials, describeFailure, resolveWrangler, runWrangler } from "./lib/wrangler.mjs";
 
 export const DEFAULT_BUCKET = "arch-competition-state";
@@ -160,10 +159,6 @@ async function snapshotDatabase(dbPath, snapshotPath) {
   }
 }
 
-function sha256(buffer) {
-  return createHash("sha256").update(buffer).digest("hex");
-}
-
 // -- R2 access through wrangler ----------------------------------------------------------------
 
 function createContext({ env, repoRoot, bucket, log, workDir }) {
@@ -212,7 +207,7 @@ function itemCount(counts) {
 }
 
 function validatePointer(pointer) {
-  if (!pointer || pointer.version !== 1 || typeof pointer.generation !== "string") {
+  if (!pointer || ![1, 2].includes(pointer.version) || typeof pointer.generation !== "string") {
     throw new StateError("latest.json has an unexpected format");
   }
   pointer.history ??= [];
@@ -220,9 +215,11 @@ function validatePointer(pointer) {
     throw new StateError("latest.json has no notice count");
   }
   for (const entry of [pointer, ...(pointer.history ?? [])]) {
-    assertKey(entry.db?.key);
-    if (entry.geocode) {
-      assertKey(entry.geocode.key);
+    for (const slot of [entry.db, ...(entry.geocode ? [entry.geocode] : [])]) {
+      if (!slot || (slot.parts && (!Array.isArray(slot.parts) || !slot.parts.length))) {
+        throw new StateError("latest.json holds an invalid archive");
+      }
+      for (const part of archiveParts(slot)) assertKey(part.key);
     }
   }
   return pointer;
@@ -247,7 +244,7 @@ function formatCounts(counts) {
 
 // -- commands ----------------------------------------------------------------------------------
 
-async function push({ context, dbPath, options, now }) {
+async function push({ context, dbPath, options, now, partSize }) {
   if (!existsSync(dbPath)) {
     throw new StateError("No local database to push");
   }
@@ -275,25 +272,22 @@ async function push({ context, dbPath, options, now }) {
   }
   const generation = utcTimestamp(stamp);
 
-  const files = [{ name: DB_FILE, source: snapshotPath, contentType: "application/gzip", slot: "db" }];
+  const files = [{ name: DB_FILE, source: snapshotPath, slot: "db" }];
   const geocodePath = path.join(path.dirname(dbPath), GEOCODE_FILE);
   if (existsSync(geocodePath)) {
-    files.push({ name: GEOCODE_FILE, source: geocodePath, contentType: "application/gzip", slot: "geocode" });
+    files.push({ name: GEOCODE_FILE, source: geocodePath, slot: "geocode" });
   }
   const entry = { generation, createdAt: stamp.toISOString(), counts };
   for (const file of files) {
-    const gz = gzipSync(readFileSync(file.source), { level: 9 });
-    const gzPath = path.join(context.workDir, `${file.name}.gz`);
-    writeFileSync(gzPath, gz);
-    const key = `state/${generation}/${file.name}.gz`;
-    context.put(key, gzPath, file.contentType);
-    entry[file.slot] = { key, sha256: sha256(gz), size: gz.length };
+    const key = "state/" + generation + "/" + file.name + ".gz";
+    entry[file.slot] = await uploadArchive(context, file.source, key, partSize);
   }
 
   const generations = [entry, ...(pointer ? [stripHistory(pointer), ...pointer.history] : [])];
   const kept = generations.slice(0, KEEP_GENERATIONS);
   const dropped = generations.slice(KEEP_GENERATIONS);
-  const nextPointer = { version: 1, ...kept[0], history: kept.slice(1) };
+  const version = kept.some(g => g.db.parts || g.geocode?.parts) ? 2 : 1;
+  const nextPointer = { version, ...kept[0], history: kept.slice(1) };
   const pointerPath = path.join(context.workDir, "latest.next.json");
   writeFileSync(pointerPath, `${JSON.stringify(nextPointer, null, 2)}\n`, "utf8");
   context.put(POINTER_KEY, pointerPath, "application/json");
@@ -301,10 +295,7 @@ async function push({ context, dbPath, options, now }) {
   // Pruning comes after the new pointer is live; a failed delete only leaves an unreferenced object.
   let deleted = 0;
   for (const old of dropped) {
-    for (const slot of [old.db, old.geocode]) {
-      if (!slot) {
-        continue;
-      }
+    for (const slot of [old.db, old.geocode].filter(Boolean).flatMap(archiveParts)) {
       const failure = context.remove(slot.key);
       if (failure === null) {
         deleted += 1;
@@ -314,7 +305,7 @@ async function push({ context, dbPath, options, now }) {
     }
   }
   context.log(
-    `Pushed generation ${generation} to ${context.bucket} (${files.length} object(s), ` +
+    `Pushed generation ${generation} to ${context.bucket} (${files.reduce((n, f) => n + archiveParts(entry[f.slot]).length, 0)} object(s), ` +
       `${entry.db.size} bytes gz; ${formatCounts(counts)}); kept ${kept.length} generation(s), deleted ${deleted} object(s).`,
   );
 }
@@ -340,7 +331,7 @@ async function pull({ context, dbPath, options }) {
   }
 
   const stagedDb = path.join(context.workDir, `restore-${DB_FILE}`);
-  writeFileSync(stagedDb, downloadVerified(context, entry.db));
+  await restoreArchive(context, entry.db, stagedDb);
   assertIntegrity(stagedDb, "downloaded database");
   const counts = readCounts(stagedDb);
 
@@ -358,9 +349,9 @@ async function pull({ context, dbPath, options }) {
       );
     }
   }
-  let geocode = null;
+  const geocode = path.join(context.workDir, GEOCODE_FILE);
   if (entry.geocode) {
-    geocode = downloadVerified(context, entry.geocode);
+    await restoreArchive(context, entry.geocode, geocode);
   }
 
   mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -371,27 +362,10 @@ async function pull({ context, dbPath, options }) {
     rmSync(`${dbPath}${suffix}`, { force: true });
   }
   renameSync(pendingPath, dbPath);
-  if (geocode !== null) {
-    writeFileSync(path.join(path.dirname(dbPath), GEOCODE_FILE), geocode);
+  if (entry.geocode) {
+    copyFileSync(geocode, path.join(path.dirname(dbPath), GEOCODE_FILE));
   }
   context.log(`Restored generation ${entry.generation} from ${context.bucket} (${formatCounts(counts)}).`);
-}
-
-/** Download one object, check size and sha256, return the gunzipped bytes. */
-function downloadVerified(context, slot) {
-  const target = path.join(context.workDir, path.basename(slot.key));
-  if (!context.get(slot.key, target)) {
-    throw new StateError(`${slot.key} is listed in latest.json but is missing from the bucket`);
-  }
-  const bytes = readFileSync(target);
-  if (bytes.length !== slot.size || sha256(bytes) !== slot.sha256) {
-    throw new StateError(`${slot.key} does not match the size/sha256 recorded in latest.json`);
-  }
-  try {
-    return gunzipSync(bytes);
-  } catch {
-    throw new StateError(`${slot.key} is not valid gzip data`);
-  }
 }
 
 function stats({ dbPath, log, now }) {
@@ -419,7 +393,7 @@ function stats({ dbPath, log, now }) {
 export async function main(
   argv = process.argv.slice(2),
   env = process.env,
-  { log = console.log, repoRoot = REPO_ROOT, now = new Date() } = {},
+  { log = console.log, repoRoot = REPO_ROOT, now = new Date(), partSize = MAX_PART_BYTES } = {},
 ) {
   let workDir = null;
   try {
@@ -437,7 +411,7 @@ export async function main(
     const bucket = options.bucket ?? (env[BUCKET_ENV_VAR]?.trim() || DEFAULT_BUCKET);
     const context = createContext({ env, repoRoot, bucket, log, workDir });
     if (options.command === "push") {
-      await push({ context, dbPath, options, now });
+      await push({ context, dbPath, options, now, partSize });
     } else {
       await pull({ context, dbPath, options });
     }

@@ -31,13 +31,13 @@ function setup(t) {
 }
 
 /** Run the CLI in-process; returns the exit code and what it printed. */
-async function run(ctx, argv, { env = {}, now = new Date("2026-11-15T02:00:00Z") } = {}) {
+async function run(ctx, argv, { env = {}, now = new Date("2026-11-15T02:00:00Z"), partSize } = {}) {
   const out = [];
   const err = [];
   const original = console.error;
   console.error = (message) => err.push(String(message));
   try {
-    const code = await main(argv, { ...ctx.env, ...env }, { log: (line) => out.push(line), repoRoot: REPO_ROOT, now });
+    const code = await main(argv, { ...ctx.env, ...env }, { log: (line) => out.push(line), repoRoot: REPO_ROOT, now, partSize });
     return { code, out: out.join("\n"), err: err.join("\n") };
   } finally {
     console.error = original;
@@ -213,7 +213,10 @@ test("only the newest 14 generations are kept; older ones can be restored while 
   const total = KEEP_GENERATIONS + 2;
   for (let day = 0; day < total; day += 1) {
     const now = new Date(Date.UTC(2026, 10, 1 + day, 2, 0, 0));
-    const result = await run(ctx, day === 0 ? ["push", "--init"] : ["push"], { now });
+    // The first generation has multiple parts; rotating it must remove every object.
+    const result = await run(ctx, day === 0 ? ["push", "--init"] : ["push"], {
+      now, partSize: day === 0 ? 4096 : undefined,
+    });
     assert.equal(result.code, 0, result.err);
   }
 
@@ -296,4 +299,29 @@ test("push refuses to replace a backup with missing backlog rows", async (t) => 
   const result = await run(ctx, ["push"], { now: new Date("2026-11-16T02:00:00Z") });
   assert.equal(result.code, 1);
   assert.match(result.err, /items/);
+});
+
+test("a backup larger than one upload restores all parts and rejects a damaged later part", async (t) => {
+  const ctx = setup(t);
+  seedLocal(ctx.dbPath, 5);
+  const partSize = 4096;
+  assert.equal((await run(ctx, ["push", "--init"])).code, 0);
+  const original = readFileSync(ctx.r2("latest.json"), "utf8");
+  const aborted = await run(ctx, ["push"], { partSize, env: { FAKE_FAIL_PUT: ".part2" } });
+  assert.equal(aborted.code, 1);
+  assert.equal(readFileSync(ctx.r2("latest.json"), "utf8"), original);
+  const pushed = await run(ctx, ["push"], { partSize });
+  assert.equal(pushed.code, 0, pushed.err);
+  const pointer = JSON.parse(readFileSync(ctx.r2("latest.json")));
+  const parts = pointer.db.parts;
+  assert.ok(parts?.length > 1, "the database cannot fit in one upload");
+  assert.ok(parts.every(p => p.size <= partSize && readFileSync(ctx.r2(p.key)).length === p.size));
+  const fresh = setup(t);
+  fresh.env.FAKE_WRANGLER_DIR = ctx.store;
+  assert.equal((await run(fresh, ["pull"])).code, 0);
+  assert.equal(ledgerCount(fresh.dbPath), 5);
+  assert.equal((await run(fresh, ["pull", "--generation", JSON.parse(original).generation])).code, 0);
+  writeFileSync(ctx.r2(parts[1].key), "broken");
+  assert.equal((await run(fresh, ["pull"])).code, 1);
+  assert.equal(ledgerCount(fresh.dbPath), 5);
 });
