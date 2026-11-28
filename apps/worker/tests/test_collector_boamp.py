@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import timedelta
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -11,6 +12,7 @@ from support import build_source as _build_source
 from arch_competition_ops import clock
 from arch_competition_ops.collectors import boamp
 from arch_competition_ops.collectors.boamp import collect_boamp_documents
+from arch_competition_ops.collectors.pagination import track_pages
 
 
 def _source():
@@ -202,6 +204,46 @@ def test_ai_mode_keeps_design_and_build_works_notices_by_title() -> None:
     documents = collect_boamp_documents(_source(), limit=2000, fetch_json=fetch)
 
     assert _ids(documents) == ["dnb", "works"]
+
+
+def _opendatasoft(rows: list[dict[str, Any]]):
+    """Date filters and offsets as the records API applies them; it rejects ordering a text field."""
+
+    def fetch(url: str) -> dict[str, Any]:
+        query = parse_qs(urlsplit(url).query)
+        where = query["where"][0]
+        assert not re.search(r"idweb\s*[<>]", where), "IncompatibleTypesInComparisonFilter"
+        bounds = dict(re.findall(r"dateparution (>=|<=) date'([\d-]+)'", where))
+        matched = sorted(
+            (
+                row
+                for row in rows
+                if bounds[">="] <= row["dateparution"] <= bounds.get("<=", "9999-12-31")
+            ),
+            key=lambda row: (row["dateparution"], row["idweb"]),
+            reverse=True,
+        )
+        offset = int(query["offset"][0])
+        return {"results": matched[offset : offset + int(query["limit"][0])]}
+
+    return fetch
+
+
+def test_bounded_window_reads_past_one_page_and_resumes_inside_a_day():
+    # 90 notices on the newest day and 150 on the one before, so both page and run boundaries
+    # fall inside a day.
+    rows = [_notice(f"a{index:03}", day=1) for index in range(90)]
+    rows += [_notice(f"b{index:03}", day=2) for index in range(150)]
+    fetch = _opendatasoft(rows)
+    read: list[str] = []
+    cursor = ""
+
+    for limit in (130, 130):
+        with track_pages(10, limit, _day(0), cursor) as pages:
+            read += _ids(collect_boamp_documents(_source(), limit=limit, fetch_json=fetch))
+        cursor = pages.cursor
+
+    assert sorted(read) == sorted(row["id"] for row in rows)
 
 
 def test_missing_or_root_url_uses_the_public_notice_identifier():
