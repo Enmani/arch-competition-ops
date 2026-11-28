@@ -1,0 +1,26 @@
+---
+title: Daily ingest recovery
+status: done
+updated_at: 2026-11-28
+related_docs:
+  - docs/ARCHITECTURE.md
+  - CLOUDFLARE_DEPLOY_RUNBOOK.md
+---
+
+## Recovery from interrupted daily collection
+
+### Changed
+
+French notice paging now resumes within a publication day. Listing and detail failures preserve recoverable work. Repeated provider request failures stop further submissions. The cloud job reserves time for publication and backup. Large backups span multiple verified objects.
+
+### Why
+
+The daily runs repeatedly lost collection progress. The compressed state was approaching the upload limit. The cloud runbook describes restoration and compatibility with older generations.
+
+### Validation
+
+Run `npm run check`. Collector, screening, workflow and backup regressions use local fixtures. The BOAMP records API returned all 2,281 notices in the 21–27 November window during a resumed read.
+
+### Modified Files
+
+Worker changes are under `apps/worker/src/arch_competition_ops/` and `apps/worker/tests/`. The [daily workflow](../../.github/workflows/daily-ingest.yml), [time calculation](../../scripts/ingest-time-budget.mjs), [backup command](../../scripts/cloud-state.mjs) and [archive handling](../../scripts/lib/state-archive.mjs) have coverage under `tests/`.

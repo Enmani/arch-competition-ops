@@ -425,11 +425,11 @@ Remove-Item Env:ARCH_COMPETITION_OPS_DB
 
 ### Known limits
 
-- Job limit: a job may run 6 hours. The workflow caps the ingest step at 290 minutes so the D1 sync and the state push still run if the ingest takes too long; work finished before that is kept (ledger and assessment cache) and the next run continues. With 8 parallel assessments a normal day takes about half an hour; a large backfill (`publication_date_from`) can exceed it and is simply continued by the next run.
+- Job limit: a job may run 6 hours. Within its 350-minute job, the workflow subtracts elapsed setup time and reserves the configured time for title polishing, D1 sync and R2 backup plus two minutes for transitions. Ingest can use the remaining whole minutes up to 290; work finished before that is kept (ledger and assessment cache) and the next run continues. With 8 parallel assessments a normal day takes about half an hour; a large backfill (`publication_date_from`) can exceed it and is simply continued by the next run.
 - Schedules switch off: GitHub disables the schedule of a public repository after 60 days without repository activity. The last step of every run calls the workflow `enable` endpoint as a keepalive and never fails the run. If the schedule is ever off (Actions tab shows the workflow as disabled), enable it there or run `gh workflow enable daily-ingest.yml`.
 - Satellite preview images are not produced by the cloud run. Records that are new since the last local `npm run prewarm:previews -w @arch-competition/web` plus deploy show the locator placeholder until previews are rebuilt locally and the Worker is redeployed (see Preview images below).
 - The raw HTML evidence archive (`artifacts/html`) is not kept between runs; only the database and the geocode cache are stored.
-- Stored state is one gzip file per generation; `wrangler r2 object put` accepts objects up to about 300 MB, which is far above the current 10 MB database.
+- A generation stores each compressed file in one object up to 300 MiB. Larger gzip files are stored in ordered parts, each with its recorded size and checksum. Use the current restore script for generations containing parts. It also reads older single-object backups.
 - Pruning old generations is best effort: a failed delete only leaves an unreferenced object under `state/`, which can be removed by hand.
 - Only people with write access to the repository can start `workflow_dispatch` runs; forks and pull requests cannot start this workflow or read its secrets.
 
