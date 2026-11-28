@@ -125,6 +125,13 @@ def polish_titles(
                 except (ScreeningError, ScreeningBudgetExceeded) as exc:
                     summary.errors.append(str(exc))
                     summary.cost_usd += getattr(exc, "cost_usd", 0)
+                    if isinstance(exc, ScreeningError) and str(exc) in {
+                        "max_tokens",
+                        "incomplete_response",
+                        "refusal",
+                    }:
+                        # Only this input batch lacked a usable answer. Keep its titles pending.
+                        continue
                     break
                 summary.batches += 1
                 summary.cached_batches += int(result.cached)

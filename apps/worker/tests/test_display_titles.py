@@ -414,3 +414,30 @@ def test_default_provider_translates_titles_with_isolated_prompt(title_workspace
     }
     assert calls[0]["output_config"]["format"]["type"] == "json_schema"
     assert polish_titles(settings, use_ai=True).batches == 0
+
+
+@pytest.mark.parametrize("code,calls_expected", [("max_tokens", 2), ("http_429", 1)])
+def test_one_truncated_title_batch_leaves_other_batches_readable(
+    title_workspace, monkeypatch, code, calls_expected
+):
+    from arch_competition_ops.screening.client import ScreeningError
+    from arch_competition_ops.titles import service
+
+    _store(title_workspace, "Museum roof", "City library", "Art gallery")
+    monkeypatch.setattr(service, "BATCH_SIZE", 1)
+    calls = []
+    condense = service.condense_batch
+
+    def read(*args):
+        calls.append(args[-1][0].competition_id)
+        if len(calls) == 1:
+            raise ScreeningError(code)
+        return condense(*args)
+
+    monkeypatch.setattr(service, "condense_batch", read)
+    payload = {"items": [{"id": 0, "title_en": "Library", "title_zh": "图书馆"}]}
+    with _client([], payload) as client:
+        result = polish_titles(title_workspace, use_ai=True, max_batches=2, client=client)
+    assert result.errors == [code]
+    assert len(set(calls)) == calls_expected
+    assert result.batches == calls_expected - 1

@@ -11,7 +11,7 @@ related_docs:
 
 ### Changed
 
-French notice paging now resumes within a publication day. Listing and detail failures preserve recoverable work. Repeated provider request failures stop further submissions. The cloud job reserves time for publication and backup. Large backups span multiple verified objects.
+French notice paging now resumes within a publication day. Listing and detail failures preserve recoverable work. Repeated provider request failures stop further submissions. A truncated title translation leaves that group pending and the remaining groups can still run within the existing limit. The cloud job reserves time for publication and backup. Large backups span multiple verified objects.
 
 ### Why
 
