@@ -7,12 +7,15 @@ name: Daily ingest
 #
 # PUBLIC REPOSITORY: run logs are world-readable. Nothing here uploads artifacts, and every step
 # prints counts only (never database contents, SQL values or environment values).
-# Triggers are schedule and workflow_dispatch only, so a fork or a pull request can never reach the
-# secrets. Secrets are passed to the individual steps that need them, never to the whole job.
+# Triggers are the daily schedule, a manual run, or an explicit main-branch checkpoint request.
+# A fork or pull request cannot reach the secrets. Secrets stay on their individual steps.
 
 on:
   schedule:
     - cron: "0 2 * * *" # 02:00 UTC every day
+  push:
+    branches: [main]
+    paths: ["config/recovery/anac-2026-11-13.json"]
   workflow_dispatch:
     inputs:
       batch_id:
@@ -92,6 +95,23 @@ jobs:
           node-version-file: .nvmrc
           cache: npm
 
+      - name: Load the ANAC recovery request
+        if: ${{ github.event_name == 'push' }}
+        run: |
+          node --input-type=module <<'JS' >> "$GITHUB_ENV"
+          import { readFileSync } from 'node:fs';
+          const { from, passes } = JSON.parse(readFileSync('config/recovery/anac-2026-11-13.json', 'utf8'));
+          if (typeof from !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(from) ||
+              !Number.isInteger(passes) || passes < 1 || passes > 30) {
+            throw new Error('Invalid ANAC recovery request');
+          }
+          process.stdout.write(`ANAC_BACKFILL_PASSES=${passes}\n`);
+          // A GitHub rerun of an interrupted recovery must not rewind its saved progress.
+          if (process.env.GITHUB_RUN_ATTEMPT === '1') {
+            process.stdout.write(`PUBLICATION_DATE_FROM=${from}\n`);
+          }
+          JS
+
       - name: Check the inputs
         run: |
           [[ "$BATCH_ID" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || { echo "Invalid batch_id"; exit 2; }
@@ -100,6 +120,9 @@ jobs:
 
           [[ "$ANAC_BACKFILL_PASSES" =~ ^(0|[1-9]|[12][0-9]|30)$ ]] \
             || { echo "anac_backfill_passes must be 0–30"; exit 2; }
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$ANAC_BACKFILL_PASSES" == 0 ]]; then
+            echo "Push recovery must be ANAC-only"; exit 2
+          fi
           if [[ "$ANAC_BACKFILL_PASSES" != 0 ]]; then
             [[ "$GITHUB_REF" == "refs/heads/main" && "$DRY_RUN" == "false" ]] \
               || { echo "ANAC backfill requires main and dry_run=false"; exit 2; }

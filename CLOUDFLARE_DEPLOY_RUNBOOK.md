@@ -497,6 +497,10 @@ discovery budget defaults to 80 pages / 8,000 rows per pass
 (`ARCH_COMPETITION_OPS_ANAC_DISCOVERY_PAGE_CAP` /
 `ARCH_COMPETITION_OPS_ANAC_CANDIDATE_CAP`); paid screening limits are unchanged.
 
+The one-time November recovery is triggered by the exact main-branch path
+`config/recovery/anac-2026-11-13.json`. Ordinary code pushes do not trigger recovery.
+A rerun of that push uses the private checkpoint instead of rewinding to the original date.
+
 To recover the November 2026 gaps **after the repair is merged**, run **Daily ingest** on
 `main` with `anac_backfill_passes=1` and `publication_date_from=2026-11-13` on the first run.
 Set `dry_run=false`. This mode uses the normal concurrency guard and R2 state, but skips

@@ -33,10 +33,14 @@ function childKeys(topKey) {
   return keys;
 }
 
-test("triggers are schedule and workflow_dispatch only", () => {
-  assert.deepEqual(childKeys("on").sort(), ["schedule", "workflow_dispatch"]);
+test("triggers are schedule, workflow_dispatch and the scoped main recovery request", () => {
+  assert.deepEqual(childKeys("on").sort(), ["push", "schedule", "workflow_dispatch"]);
   assert.match(WORKFLOW, /^ {4}- cron: "0 2 \* \* \*"/m, "once a day at 02:00 UTC");
-  assert.doesNotMatch(CODE.join("\n"), /pull_request|workflow_run|issue_comment|\bpush:\s*$/);
+  assert.doesNotMatch(CODE.join("\n"), /pull_request|workflow_run|issue_comment/);
+  assert.match(WORKFLOW, /push:\n {4}branches: \[main\]\n {4}paths: \["config\/recovery\/anac-2026-11-13.json"\]/);
+  assert.match(WORKFLOW, /GITHUB_EVENT_NAME" == "push" && "\$ANAC_BACKFILL_PASSES" == 0/);
+  assert.match(WORKFLOW, /github\.event_name == 'push'/);
+  assert.match(WORKFLOW, /GITHUB_RUN_ATTEMPT === '1'/);
 });
 
 test("manual inputs: batch_id, publication_date_from and a boolean dry_run", () => {
