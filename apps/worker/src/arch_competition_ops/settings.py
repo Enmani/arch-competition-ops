@@ -53,6 +53,10 @@ class Settings(BaseSettings):
     # The batch sets its paid limits once, before parallel assessments start.
     _source_daily_limit: int | None = PrivateAttr(default=None)
     _reading_run_since: str | None = PrivateAttr(default=None)
+    # ANAC publishes thousands of rows per day; give this one source a separate
+    # discovery budget without changing the paid reading limit or other feeds.
+    anac_discovery_page_cap: int = Field(default=80, ge=1, le=200)
+    anac_candidate_cap: int = Field(default=8000, ge=1, le=20000)
     discovery_page_cap: int = Field(default=40, ge=1, le=200)
     discovery_window_days: int = Field(default=7, ge=1, le=30)
     unread_max_age_days: int = Field(default=30, ge=1)

@@ -5,11 +5,12 @@ import json
 import logging
 import sys
 from collections.abc import Callable, Sequence
+from datetime import date
 from pathlib import Path
 
 import requests
 
-from arch_competition_ops import __version__
+from arch_competition_ops import __version__, clock
 from arch_competition_ops.automation import (
     DEFAULT_AUTOMATION_CONFIG_PATH,
     AutomationBatchResult,
@@ -31,7 +32,7 @@ from arch_competition_ops.ingest import (
     SourceNotFoundError,
     ingest_source,
 )
-from arch_competition_ops.locking import LockHeldError, is_locked, read_lock_holder
+from arch_competition_ops.locking import LockHeldError, exclusive_lock, is_locked, read_lock_holder
 from arch_competition_ops.maintenance import (
     cleanup_expired_competitions,
     rebuild_review_queue,
@@ -45,7 +46,12 @@ from arch_competition_ops.screening import commands as screening_commands
 from arch_competition_ops.screening.client import ScreeningError
 from arch_competition_ops.settings import Settings
 from arch_competition_ops.storage import list_competitions
-from arch_competition_ops.storage.backlog import requeue_failed, terminal_notices
+from arch_competition_ops.storage.backlog import (
+    collection_progress,
+    requeue_failed,
+    rewind_collection,
+    terminal_notices,
+)
 from arch_competition_ops.titles import commands as title_commands
 
 EXIT_FAILURE = 1
@@ -143,6 +149,12 @@ def build_parser() -> argparse.ArgumentParser:
     ingest_parser.add_argument("--collect-only", action="store_true")
     ingest_parser.add_argument("--publication-date-from")
 
+    backfill = subparsers.add_parser(
+        "backfill-anac", help="resume bounded ANAC discovery without AI or publishing"
+    )
+    backfill.add_argument("--from", dest="backfill_from", metavar="YYYY-MM-DD")
+    backfill.add_argument("--passes", type=int, default=1)
+
     batch_parser = subparsers.add_parser(
         "ingest-batch",
         help="ingest every source of an automation batch under the cross-process ingest lock",
@@ -202,6 +214,36 @@ def _handle_ingest_source(settings: Settings, args: argparse.Namespace) -> int:
     )
     _print_ingest_result(result)
     return EXIT_FAILURE if result.has_failures else 0
+
+
+def _handle_backfill_anac(settings: Settings, args: argparse.Namespace) -> int:
+    source_id = "anac_bdncp_contracts"
+    if not 1 <= args.passes <= 30:
+        raise ValueError("--passes must be between 1 and 30")
+    start = date.fromisoformat(args.backfill_from) if args.backfill_from else None
+    if start and (args.backfill_from != start.isoformat() or start >= clock.today()):
+        raise ValueError("--from must be YYYY-MM-DD and precede today")
+    with exclusive_lock(settings.resolve_path(settings.ingest_lock), label="backfill-anac"):
+        db = initialize_database(settings)
+        if start:
+            rewind_collection(db, source_id, start.isoformat(), settings.anac_candidate_cap)
+        before = collection_progress(db, source_id)
+        if not before[0]:
+            raise ValueError("no ANAC checkpoint; specify --from YYYY-MM-DD")
+        for _ in range(args.passes):
+            if before[0] and before[0] >= clock.today().isoformat():
+                break
+            result = ingest_source(settings, source_id=source_id, collect_only=True)
+            _print_ingest_result(result)
+            if result.has_failures:
+                return EXIT_FAILURE
+            after = collection_progress(db, source_id)
+            if before == after:
+                _safe_print("error: ANAC backfill checkpoint did not advance")
+                return EXIT_FAILURE
+            before = after
+        _safe_print(f"ANAC checkpoint: {before[0]}, cursor={before[1] or '-'}")
+    return 0
 
 
 def _handle_backlog_report(settings, args):
@@ -441,6 +483,7 @@ def _handler_for(args: argparse.Namespace) -> Callable[[Settings, argparse.Names
             or 0
         ),
         "ingest-source": _handle_ingest_source,
+        "backfill-anac": _handle_backfill_anac,
         "ingest-batch": _handle_ingest_batch,
         "ingest-lock-status": _handle_ingest_lock_status,
         "list": _handle_list,

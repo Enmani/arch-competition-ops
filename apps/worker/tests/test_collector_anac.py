@@ -6,11 +6,14 @@ from datetime import timedelta
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
 from support import build_source as _build_source
 
 from arch_competition_ops import clock
 from arch_competition_ops.collectors import anac
 from arch_competition_ops.collectors.anac import collect_anac_documents
+from arch_competition_ops.collectors.pagination import ListingResponseError, track_pages
+from arch_competition_ops.http import HttpStatusError
 
 
 def _source():
@@ -112,6 +115,7 @@ def test_ai_mode_reads_the_open_groups_and_keeps_design_cpv_contests_and_unknown
     assert query["dataPubblicazioneStart"] == [
         (clock.today() - timedelta(days=7)).strftime("%d/%m/%Y")
     ]
+    assert query["dataPubblicazioneEnd"] == [clock.today().strftime("%d/%m/%Y")]
     assert query["size"] == ["100"]
     assert query["sortField"] == ["dataPubblicazione"]
     assert query["sortDirection"] == ["desc"]
@@ -131,7 +135,7 @@ def test_pages_with_a_fixed_size_until_the_last_page() -> None:
     assert {query["size"][0] for query in requests} == {"100"}
 
 
-def test_stops_at_the_first_notice_older_than_the_window() -> None:
+def test_skips_rows_outside_the_window_without_ending_the_scan() -> None:
     page = [_notice("new", day=2), _notice("old", day=4)]
     fetch, requests = _pages(page + [_notice(f"x{i}", day=5) for i in range(98)], page)
 
@@ -143,7 +147,7 @@ def test_stops_at_the_first_notice_older_than_the_window() -> None:
     )
 
     assert _ids(documents) == ["new"]
-    assert len(requests) == 1
+    assert len(requests) == 2
 
 
 def test_page_cap_stops_a_runaway_window_with_a_warning(monkeypatch, caplog) -> None:
@@ -196,3 +200,78 @@ def test_ai_mode_keeps_design_and_build_works_notices_by_title() -> None:
     documents = collect_anac_documents(_source(), limit=2000, fetch_json=fetch)
 
     assert _ids(documents) == ["integrato", "works"]
+
+
+@pytest.mark.parametrize("cut", [100, 103, 210])
+def test_bounded_discovery_resumes_page_and_offset_and_finishes_at_cap(cut) -> None:
+    fetch, seen = _pages(
+        [_notice(f"r{i}") for i in range(100)],
+        [_notice(f"r{i}") for i in range(100, 200)],
+        [_notice(f"r{i}") for i in range(200, 210)],
+    )
+    day = _day(1)
+    with track_pages(80, cut, day, "") as first:
+        a = collect_anac_documents(
+            _source(), publication_date_from=day, limit=cut, fetch_json=fetch
+        )
+    assert first.complete == (cut == 210)
+    if first.complete:
+        assert not first.unfinished
+        b = []
+    else:
+        expected = [1, 0] if cut == 100 else [1, 3]
+        assert json.loads(first.cursor) == expected
+        with track_pages(80, 1000, day, first.cursor) as second:
+            b = collect_anac_documents(
+                _source(), publication_date_from=day, limit=1000, fetch_json=fetch
+            )
+        assert second.complete and not second.unfinished
+    assert _ids(a + b) == [f"r{i}" for i in range(210)]
+    assert {(x["dataPubblicazioneStart"][0], x["dataPubblicazioneEnd"][0]) for x in seen} == {
+        ((clock.today() - timedelta(days=1)).strftime("%d/%m/%Y"),) * 2
+    }
+
+
+def test_tracked_discovery_is_not_hard_capped_at_50_pages() -> None:
+    fetch, seen = _pages(
+        *[[_notice(f"r{page}-{j}") for j in range(100)] for page in range(55)],
+        [_notice("last")],
+    )
+    day = _day(1)
+    with track_pages(80, 8000, day, "") as state:
+        result = collect_anac_documents(
+            _source(), publication_date_from=day, limit=8000, fetch_json=fetch
+        )
+    assert state.complete and len(seen) == 56 and len(result) == 5501
+    assert _ids(result)[-1] == "last"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {},
+        {"content": [], "last": False, "totalPages": 2},
+        {"content": [_notice("x")], "number": 0, "last": True},
+        HttpStatusError("upstream rejected a page", url=anac.ANAC_AVVISI_URL, status_code=400),
+    ],
+)
+def test_bad_second_page_keeps_rows_and_retries_that_page(bad) -> None:
+    def fetch(url):
+        page = int(parse_qs(urlsplit(url).query)["page"][0])
+        if page == 0:
+            return dict(content=[_notice(f"r{i}") for i in range(100)], last=False)
+        if isinstance(bad, Exception):
+            raise bad
+        return bad
+
+    day = _day(1)
+    with track_pages(10, 800, day, "") as state:
+        result = collect_anac_documents(
+            _source(), publication_date_from=day, limit=800, fetch_json=fetch
+        )
+    assert len(result) == 100
+    assert not state.complete and state.unfinished
+    assert json.loads(state.cursor) == [1, 0]
+    assert isinstance(
+        state.interrupted, ListingResponseError if isinstance(bad, dict) else type(bad)
+    )

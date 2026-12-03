@@ -205,7 +205,8 @@ def ingest_source(
     timings = {"collect_s": 0.0, "ai_s": 0.0, "post_s": 0.0, "db_s": 0.0, "meta_s": 0.0}
     if queued_row_ids is None:
         t_collect = time.monotonic()
-        collection_limit = settings.ai_candidate_cap
+        closed_day = source.collector == "anac_legal_publicity_api"
+        collection_limit = settings.anac_candidate_cap if closed_day else settings.ai_candidate_cap
         start, end, cursor = backlog.collection_window(
             db_path,
             source_id,
@@ -215,6 +216,7 @@ def ingest_source(
             settings.discovery_window_days,
             source.collector
             in {
+                "anac_legal_publicity_api",
                 "ted_search_api",
                 "boamp_opendatasoft",
                 "ggzy_public_notices",
@@ -224,9 +226,13 @@ def ingest_source(
                 "oeffentlichevergabe_ocds",
             },
             criteria_hash,
+            closed_day=closed_day,
         )
+        hold_window = closed_day and start >= clock.today().isoformat()
 
         def collect(items):
+            if hold_window:
+                return []
             if collected_documents is not None:
                 return collected_documents
             return collect_source_documents(
@@ -238,7 +244,7 @@ def ingest_source(
 
         try:
             discovered, pages, recovery = collect_window(
-                db_path, source_id, settings, end, cursor, collect
+                db_path, source_id, settings, end, cursor, collect, closed_day=closed_day
             )
             result.notes.extend(recovery)
         except Exception as exc:
@@ -265,6 +271,8 @@ def ingest_source(
             end=end,
             age_days=settings.unread_max_age_days,
             source=source,
+            closed_day=closed_day,
+            hold_window=hold_window,
         )
         if pages.interrupted is not None:
             record_run("failed", last_error=error_class(pages.interrupted))
@@ -279,7 +287,14 @@ def ingest_source(
                 f" discovery_limit source={source_id} pages={pages.used}"
                 f" items={collection_limit} resume_from={start}"
             )
-        if end and end < clock.today().isoformat():
+        if closed_day:
+            next_from, next_cursor = backlog.collection_progress(db_path, source_id)
+            pending_days = bool(next_from and next_from < clock.today().isoformat())
+            stats += (
+                f" anac_window={start} fetched={pages.used} next_from={next_from}"
+                f" next_cursor={next_cursor or '-'} backfill_pending={int(pending_days)}"
+            )
+        elif end and end < clock.today().isoformat():
             stats += f" discovery_window_through={end} backfill_pending=1"
         result.notes.append(stats)
         if collect_only or not settings.ai_enabled:

@@ -111,9 +111,9 @@ test("the sequence: pull, cleanup, repair countries, ingest, sync, push, keepali
 
   // Sync and push run after a failed ingest but never after a failed pull; dry runs skip the paid
   // ingest and the D1 apply.
-  assert.match(WORKFLOW, /name: Sync to D1\n {8}if: \$\{\{ always\(\) && steps\.pull\.outcome == 'success' && inputs\.dry_run != true && inputs\.collect_only != true \}\}/);
+  assert.match(WORKFLOW, /name: Sync to D1\n {8}if: \$\{\{ always\(\) && steps\.pull\.outcome == 'success' && inputs\.dry_run != true && inputs\.collect_only != true && env\.ANAC_BACKFILL_PASSES == '0' \}\}/);
   assert.match(WORKFLOW, /name: Push state to R2\n {8}id: push\n {8}if: \$\{\{ always\(\) && steps\.pull\.outcome == 'success' \}\}/);
-  assert.match(WORKFLOW, /name: Ingest batch\n {8}id: ingest\n {8}if: \$\{\{ inputs\.dry_run != true \}\}/);
+  assert.match(WORKFLOW, /name: Ingest batch\n {8}id: ingest\n {8}if: \$\{\{ inputs\.dry_run != true && env\.ANAC_BACKFILL_PASSES == '0' \}\}/);
   assert.match(WORKFLOW, /name: Pull state from R2\n {8}id: pull\n/);
   // The ingest step records its exit code instead of aborting the job; a final step fails the job.
   assert.match(WORKFLOW, /exit_code=\$\{PIPESTATUS\[0\]\}/);
@@ -151,4 +151,16 @@ test("ingest allowance leaves the full publication and backup time after a slow 
   assert.equal(ingestMinutes(0, finish - 59, limits.JOB, tail), 0);
   assert.equal(ingestMinutes(0, finish, limits.JOB, tail), 0);
   assert.match(WORKFLOW, /timeout-minutes: .*steps\.allowance\.outputs\.minutes/);
+});
+
+test("ANAC backfill uses main's private checkpoint and never screens or publishes", () => {
+  assert.match(WORKFLOW, /anac_backfill_passes:[\s\S]*?type: number\n\s+default: 0/);
+  const anac = WORKFLOW.split("      - name: Collect ANAC only")[1].split("      - name:")[0];
+  assert.match(anac, /env\.ANAC_BACKFILL_PASSES != '0'/);
+  assert.match(anac, /ARCH_COMPETITION_OPS_AI_ENABLED: "0"/);
+  assert.match(anac, /backfill-anac --passes "\$ANAC_BACKFILL_PASSES"/);
+  assert.doesNotMatch(anac, /secrets\.|--apply|ingest-batch|polish-titles/);
+  assert.match(WORKFLOW, /"\$GITHUB_REF" == "refs\/heads\/main" && "\$DRY_RUN" == "false"/);
+  assert.match(WORKFLOW, /name: Clean up expired records\n\s+if:.*ANAC_BACKFILL_PASSES == '0'/);
+  assert.match(WORKFLOW, /name: Fail when ANAC backfill reported errors/);
 });

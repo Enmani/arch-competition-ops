@@ -36,20 +36,31 @@ def _refresh_criteria(cx, source_id, criteria):
         )
 
 
-def collection_window(db, source_id, date_from, cap, days, supports_end, criteria=None):
+def collection_window(
+    db, source_id, date_from, cap, days, supports_end, criteria=None, *, closed_day=False
+):
     with write_transaction(db) as cx:
         _refresh_criteria(cx, source_id, criteria)
         cx.execute(
             "INSERT OR IGNORE INTO collection_resume(source_id,date_from,read_limit) VALUES(?,?,?)",
             (source_id, date_from, cap),
         )
-        start, end, cursor = cx.execute(
+        start, saved_end, cursor = cx.execute(
             "SELECT date_from,date_to,cursor FROM collection_resume WHERE source_id=?", (source_id,)
         ).fetchone()
         end = (
-            end
+            start
+            if closed_day
+            else saved_end
             or min(clock.today(), date.fromisoformat(start) + timedelta(days=days - 1)).isoformat()
         )
+        if closed_day and saved_end != end:
+            # Offsets from the previous multi-day query are not offsets in this single day.
+            cursor = ""
+            cx.execute(
+                "UPDATE collection_resume SET cursor='',listing_hash=NULL WHERE source_id=?",
+                (source_id,),
+            )
         cx.execute(
             "UPDATE collection_resume SET date_to=?,read_limit=? WHERE source_id=?",
             (end, cap, source_id),
@@ -64,6 +75,47 @@ def collection_window(db, source_id, date_from, cap, days, supports_end, criteri
                 )
             start = max(start, floor)
         return start, end if supports_end else None, cursor
+
+
+def rewind_collection(db, source_id, start, cap):
+    """Move a source's checkpoint back without resetting its queue or other sources."""
+    with write_transaction(db) as cx:
+        cx.execute(
+            "INSERT INTO collection_resume(source_id,date_from,read_limit) VALUES(?,?,?) "
+            "ON CONFLICT(source_id) DO UPDATE SET date_from=excluded.date_from, "
+            "date_to=NULL,cursor='',listing_hash=NULL,read_limit=excluded.read_limit "
+            "WHERE excluded.date_from < collection_resume.date_from",
+            (source_id, start, cap),
+        )
+
+
+def collection_progress(db, source_id):
+    with connect(db) as cx:
+        row = cx.execute(
+            "SELECT date_from,cursor FROM collection_resume WHERE source_id=?", (source_id,)
+        ).fetchone()
+    return tuple(row) if row else (None, "")
+
+
+def _cover_day(cx, source_id, day):
+    """Remove only the proven-complete day from existing coverage-gap intervals."""
+    intervals = cx.execute(
+        "SELECT date_from,date_through FROM collection_coverage_gaps "
+        "WHERE source_id=? AND date_from<=? AND date_through>=?",
+        (source_id, day, day),
+    ).fetchall()
+    if not intervals:
+        return
+    before = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+    after = (date.fromisoformat(day) + timedelta(days=1)).isoformat()
+    cx.execute(
+        "DELETE FROM collection_coverage_gaps "
+        "WHERE source_id=? AND date_from<=? AND date_through>=?",
+        (source_id, day, day),
+    )
+    remaining = [(source_id, start, before) for start, _ in intervals if start < day]
+    remaining += [(source_id, after, end) for _, end in intervals if end > day]
+    cx.executemany("INSERT OR IGNORE INTO collection_coverage_gaps VALUES(?,?,?)", remaining)
 
 
 def reset_cursor(db, source_id, *, gap=False):
@@ -171,6 +223,8 @@ def enqueue(
     age_days=30,
     repeated=False,
     source=None,
+    closed_day=False,
+    hold_window=False,
 ):
     now = clock.now_utc()
     versions = set()
@@ -224,19 +278,24 @@ def enqueue(
             "SELECT cursor,listing_hash FROM collection_resume WHERE source_id=?", (source_id,)
         ).fetchone()
         repeated = repeated or bool(
-            unfinished
+            not closed_day
+            and unfinished
             and previous
             and previous[0]
             and (previous[0] == cursor or (versions and previous[1] == signature))
         )
-        if repeated:
+        if hold_window:
+            pass  # The next closed day does not exist yet; keep its watermark.
+        elif repeated and not closed_day:
             _mark_gap(cx, source_id)
-        elif unfinished:
+        elif unfinished or repeated:
             cx.execute(
                 "UPDATE collection_resume SET cursor=?,listing_hash=? WHERE source_id=?",
                 (cursor, signature, source_id),
             )
         elif end and end < clock.today().isoformat():
+            if closed_day:
+                _cover_day(cx, source_id, end)
             next_day = (date.fromisoformat(end) + timedelta(days=1)).isoformat()
             cx.execute(
                 "UPDATE collection_resume SET date_from=?, date_to=NULL, cursor='',"
@@ -256,7 +315,7 @@ def enqueue(
             unfinished=unfinished,
         )
     if repeated:
-        stats += " paging_reset=repeated_page"
+        stats += " paging_blocked=repeated_page" if closed_day else " paging_reset=repeated_page"
     return already, count, stats, expired
 
 

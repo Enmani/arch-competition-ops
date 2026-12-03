@@ -27,6 +27,10 @@ on:
         description: "Save notices to the private backlog without paid reading or publication"
         type: boolean
         default: false
+      anac_backfill_passes:
+        description: "0 = normal run; 1–30 = ANAC-only discovery, no paid reads or D1 write"
+        type: number
+        default: 0
       dry_run:
         description: "Everything except the paid ingest and the D1 apply (still pulls, cleans up, checks the export and pushes state)"
         type: boolean
@@ -65,6 +69,7 @@ jobs:
       BATCH_ID: ${{ inputs.batch_id || 'all_enabled' }}
       PUBLICATION_DATE_FROM: ${{ inputs.publication_date_from }}
       COLLECT_ONLY: ${{ inputs.collect_only }}
+      ANAC_BACKFILL_PASSES: ${{ inputs.anac_backfill_passes || '0' }}
       DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
       ARCH_COMPETITION_OPS_AI_ENABLED: "1"
       ARCH_COMPETITION_OPS_AI_CONCURRENCY: "8"
@@ -93,6 +98,13 @@ jobs:
           [[ -z "$PUBLICATION_DATE_FROM" || "$PUBLICATION_DATE_FROM" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] \
             || { echo "publication_date_from must be YYYY-MM-DD"; exit 2; }
 
+          [[ "$ANAC_BACKFILL_PASSES" =~ ^(0|[1-9]|[12][0-9]|30)$ ]] \
+            || { echo "anac_backfill_passes must be 0–30"; exit 2; }
+          if [[ "$ANAC_BACKFILL_PASSES" != 0 ]]; then
+            [[ "$GITHUB_REF" == "refs/heads/main" && "$DRY_RUN" == "false" ]] \
+              || { echo "ANAC backfill requires main and dry_run=false"; exit 2; }
+          fi
+
       - run: npm ci
       - run: uv sync --frozen
 
@@ -110,6 +122,7 @@ jobs:
       # Same as the Windows task: the command guards itself to once a day, a failure is recorded
       # but does not block the ingest.
       - name: Clean up expired records
+        if: ${{ env.ANAC_BACKFILL_PASSES == '0' }}
         id: cleanup
         run: |
           set +e
@@ -121,7 +134,7 @@ jobs:
       # country and a geocode. Idempotent: a repaired record is no longer generic, so later runs
       # only pay for new leftovers. Best effort; it never blocks the ingest.
       - name: Repair record countries
-        if: ${{ steps.pull.outcome == 'success' }}
+        if: ${{ steps.pull.outcome == 'success' && env.ANAC_BACKFILL_PASSES == '0' }}
         timeout-minutes: 15
         continue-on-error: true
         run: uv run arch-competition-ops repair-jurisdictions | tee "$RUNNER_TEMP/countries.log"
@@ -136,7 +149,7 @@ jobs:
 
       - name: Ingest batch
         id: ingest
-        if: ${{ inputs.dry_run != true }}
+        if: ${{ inputs.dry_run != true && env.ANAC_BACKFILL_PASSES == '0' }}
         timeout-minutes: ${{ fromJSON(steps.allowance.outputs.minutes) }}
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -156,6 +169,20 @@ jobs:
           if grep -Fxq 'paid_reading_paused=true' "$RUNNER_TEMP/ingest.log"; then
             echo "paid_reading_paused=true" >> "$GITHUB_OUTPUT"
           fi
+          exit 0
+
+      - name: Collect ANAC only
+        id: anac
+        if: ${{ env.ANAC_BACKFILL_PASSES != '0' }}
+        timeout-minutes: ${{ fromJSON(steps.allowance.outputs.minutes) }}
+        env:
+          ARCH_COMPETITION_OPS_AI_ENABLED: "0"
+        run: |
+          set +e
+          args=(run arch-competition-ops backfill-anac --passes "$ANAC_BACKFILL_PASSES")
+          if [ -n "$PUBLICATION_DATE_FROM" ]; then args+=(--from "$PUBLICATION_DATE_FROM"); fi
+          uv "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/anac.log"
+          echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
           exit 0
 
       - name: Polish titles
@@ -178,7 +205,7 @@ jobs:
       # From here on, run whenever the pull worked (also after a failed ingest), never after a
       # failed pull.
       - name: Sync to D1
-        if: ${{ always() && steps.pull.outcome == 'success' && inputs.dry_run != true && inputs.collect_only != true }}
+        if: ${{ always() && steps.pull.outcome == 'success' && inputs.dry_run != true && inputs.collect_only != true && env.ANAC_BACKFILL_PASSES == '0' }}
         timeout-minutes: *sync_minutes
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -224,6 +251,10 @@ jobs:
                 sub(/^  \[NOTE\] /, ""); print "- " source " " $0
               }' "$RUNNER_TEMP/ingest.log"
             fi
+            if [ -s "$RUNNER_TEMP/anac.log" ]; then
+              echo "- ANAC collect-only exit code: \`${{ steps.anac.outputs.exit_code }}\`"
+              grep -E '^ANAC checkpoint:|^\[NOTE\].*anac_window=' "$RUNNER_TEMP/anac.log" | tail -n 3 | sed 's/^/- /' || true
+            fi
             if [ -s "$RUNNER_TEMP/stats-before.txt" ] && [ -s "$RUNNER_TEMP/stats-after.txt" ]; then
               echo
               echo "| table | before | after |"
@@ -243,4 +274,11 @@ jobs:
         if: ${{ always() && steps.ingest.outputs.exit_code != '' && steps.ingest.outputs.exit_code != '0' }}
         run: |
           echo "ingest-batch exited with code ${{ steps.ingest.outputs.exit_code }}; the sync and the state push above still ran."
+          exit 1
+
+
+      - name: Fail when ANAC backfill reported errors
+        if: ${{ always() && steps.anac.outputs.exit_code != '' && steps.anac.outputs.exit_code != '0' }}
+        run: |
+          echo "ANAC collection did not finish cleanly; check the R2 push and resume without a date."
           exit 1

@@ -488,9 +488,42 @@ Satellite images use Esri World Imagery tiles. The site displays the credit line
 
 For a collection-only run, select **collect_only** in Daily ingest. It saves notices in the private worker database and pushes that state to R2. The next paid run reads the oldest eligible notices within each source. The log reports new notices, text lengths, known unfinished pages and backlog age per source. Set **publication_date_from** to recover older notices that failed before the queue existed.
 
+### ANAC date-window recovery
+
+ANAC requires both publication dates. The worker scans one closed publication day at a time,
+freezes that day across retries, saves its page and row position with its queued notices, and
+removes only completed days from the coverage-gap log. Today is left for the next run. ANAC's
+discovery budget defaults to 80 pages / 8,000 rows per pass
+(`ARCH_COMPETITION_OPS_ANAC_DISCOVERY_PAGE_CAP` /
+`ARCH_COMPETITION_OPS_ANAC_CANDIDATE_CAP`); paid screening limits are unchanged.
+
+To recover the November 2026 gaps **after the repair is merged**, run **Daily ingest** on
+`main` with `anac_backfill_passes=1` and `publication_date_from=2026-11-13` on the first run.
+Set `dry_run=false`. This mode uses the normal concurrency guard and R2 state, but skips
+cleanup, record repair, paid screening, title polishing and D1 publication. It updates the
+private R2 backup, so it is not a read-only check. Review the ANAC progress and R2 push.
+Continue by omitting the date and supplying a bounded number of passes (start with 3);
+resupplying an older date after progress rewinds the checkpoint. Repeat until the checkpoint
+reaches today and the relevant ANAC gap intervals are gone. The next normal scheduled run
+screens eligible queued notices within its usual limits. For a live source error, inspect the
+exit code and R2 push before retrying; the failed page is not treated as covered.
+
+To rehearse from a local isolated SQLite database without touching R2 or D1:
+
+```bash
+export ARCH_COMPETITION_OPS_DB=/tmp/anac-rehearsal.sqlite
+export ARCH_COMPETITION_OPS_INGEST_LOCK=/tmp/anac-rehearsal.lock
+uv run arch-competition-ops backfill-anac --from 2026-11-13 --passes 1
+uv run arch-competition-ops backfill-anac --passes 1
+```
+
+A closed day reduces moving offsets; it cannot guarantee recovery of notices removed or
+published late upstream. Counts are raw ANAC notices, not eligible design opportunities.
+
+
 Changing the screening requirement, schema, provider, model or effort automatically requeues failed notices with up to three fresh attempts each. These retries share the normal paid limits. The batch starts with 100 slots per source by default and redistributes unused slots among sources with queued notices. Reads already reserved for the same source that UTC day count toward its allocation. Spending limits are USD 5 per run and day and USD 100 per month. Title translation shares the spending limits. If older text has been cleared, the worker first tries to fetch the notice again.
 Anthropic documents HTTP 402 for billing and may return a generic HTTP 400 for a configured spending limit. The worker also treats HTTP 400 with a billing or credit error type as an account pause. An ordinary `invalid_request_error` counts as a notice error even if its message mentions money. Repeated `http_400` lines are a reason to check the account limit as well as the request. [Anthropic error reference](https://platform.claude.com/docs/en/api/errors)
 
 A source report marked `no_readable_text` identifies a site root or notice URL whose listing and detail contain no readable notice. There is no model charge or model failure. After the first empty read the worker fetches again on later days, twice by default. The third empty read leaves a visible terminal entry; a new notice version or a manual requeue can restart it. BOAMP uses the public notice ID when the detail link is missing; rows without either identifier or link are counted as `missing_notice_url`.
 
-A site block, provider outage or busy lock leaves the notice queued without using an attempt. The report gives its error class and next retry time (one hour at first, doubling to at most 24 hours). A broken page cursor is retried once from the beginning within the existing limits. Repeated pages or a failed restart leave a dated coverage gap in the report.
+A site block, provider outage or busy lock leaves the notice queued without using an attempt. The report gives its error class and next retry time (one hour at first, doubling to at most 24 hours). A broken page cursor is retried once from the beginning within the existing limits. Repeated pages or a failed restart leave a dated coverage gap in the report. ANAC instead keeps the interrupted closed day open at its saved position; it does not skip it on an API or pagination error.

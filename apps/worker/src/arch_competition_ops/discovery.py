@@ -6,8 +6,11 @@ from arch_competition_ops.run_errors import error_class
 from arch_competition_ops.storage.backlog import reset_cursor
 
 
-def collect_window(db, source_id, settings, end, cursor, collect):
-    pages_left, items_left = settings.discovery_page_cap, settings.ai_candidate_cap
+def collect_window(db, source_id, settings, end, cursor, collect, *, closed_day=False):
+    if closed_day:
+        pages_left, items_left = settings.anac_discovery_page_cap, settings.anac_candidate_cap
+    else:
+        pages_left, items_left = settings.discovery_page_cap, settings.ai_candidate_cap
     notes = []
     spent_pages = 0
     retained = []
@@ -26,7 +29,7 @@ def collect_window(db, source_id, settings, end, cursor, collect):
             invalid_position = isinstance(error, ValueError) or (
                 isinstance(error, HttpStatusError) and error.status_code in {400, 404, 410, 422}
             )
-            if not cursor or attempt or not invalid_position:
+            if closed_day or not cursor or attempt or not invalid_position:
                 if attempt and invalid_position:
                     reset_cursor(db, source_id, gap=True)
                 if not retained:
