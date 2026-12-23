@@ -22,13 +22,13 @@
     "@arch-competition/core": "0.1.0",
     "@arch-competition/previews": "0.1.0",
     "@arch-competition/storage": "0.1.0",
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "@opennextjs/cloudflare": "^1.19.4",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@opennextjs/cloudflare": "^1.21.2",
     "next": "^15.5.15",
-    "react": "^19.0.0",
+    "react": "^19.3.1",
     "react-day-picker": "^9.14.0",
-    "react-dom": "^19.0.0",
-    "stripe": "23.2.0"
+    "react-dom": "^19.3.1",
+    "stripe": "23.4.0"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260429.1",
